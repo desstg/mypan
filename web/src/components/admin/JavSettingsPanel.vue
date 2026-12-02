@@ -23,6 +23,7 @@ import {
   syncJavAll,
   testJavConnection,
   testJavNodes,
+  testJavLTX,
   testJavServer,
 } from "@/api/jav";
 import { useAccountsStore } from "@/stores/accounts";
@@ -75,6 +76,8 @@ const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
 const loggingIn = ref(false);
+/** testingLtx 是 LTX 那一档「测试连接」的进行中状态（握手 + 取一次目录）。 */
+const testingLtx = ref(false);
 const loaded = ref(false);
 const baseline = ref("");
 
@@ -89,6 +92,9 @@ const config = ref<JavConfig | null>(null);
  */
 type JavDraft = {
   enabled: boolean;
+  ltx_base: string;
+  ltx_sync_code: string;
+  ltx_trawl_url: string;
   username: string;
   password: string;
   token: string;
@@ -137,6 +143,9 @@ const draft = reactive<JavDraft>({
   api_base: "",
   javbus_base: "",
   site_base: "",
+  ltx_base: "",
+  ltx_sync_code: "",
+  ltx_trawl_url: "",
   use_proxy: true,
   min_interval_ms: 500,
   request_gap_ms: 1000,
@@ -220,6 +229,11 @@ function applyConfig(cfg: JavConfig) {
   draft.api_base = cfg.api_base;
   draft.javbus_base = cfg.javbus_base;
   draft.site_base = cfg.site_base ?? "";
+  // LTX 三项：同步码从不回传，所以回填**永远是空**（留空 = 不修改）；
+  // 地址与会话名正常回填。
+  draft.ltx_base = cfg.ltx_base ?? "";
+  draft.ltx_sync_code = "";
+  draft.ltx_trawl_url = cfg.ltx_trawl_url ?? "";
   draft.use_proxy = cfg.use_proxy;
   draft.min_interval_ms = cfg.min_interval_ms;
   draft.request_gap_ms = cfg.request_gap_ms;
@@ -326,8 +340,28 @@ async function doTest() {
   }
 }
 
-async function doTestNodes() {
-  testing.value = true;
+/**
+ * 探活 LTX 资源库。
+ *
+ * 它与主「测试连接」分开：失败原因是另一套（没配 FlareSolverr / 人机验证过期 /
+ * 加密协议变了），混在一起报会让人不知道该改哪一项。
+ * 成功时顺带报一句目录总量 —— 那是「真的取到数据了」的硬证据，
+ * 比一个「连通成功」可信得多。
+ */
+async function doTestLtx() {
+  testingLtx.value = true;
+  try {
+    const res = await testJavLTX();
+    if (res.ok) toast.success(`${res.message}，目录 ${res.total} 部`);
+    else toast.error(res.message);
+  } catch (err) {
+    toast.error(getApiErrorMessage(err, "LTX 测试失败"));
+  } finally {
+    testingLtx.value = false;
+  }
+}
+
+async function doTestNodes() {  testing.value = true;
   try {
     const res = await testJavNodes();
     const parts = res.results.map((r, i) => {
@@ -643,6 +677,83 @@ onMounted(async () => {
                 {{ testing ? "测试中…" : "测试连接" }}
               </AppButton>
             </div>
+            </template>
+          </SettingsRow>
+        </SettingsCard>
+
+        <!-- LTX 资源库：详情页「LTX 链接」那一档的数据源。
+             它没有账号密码，用的是同步码；而取数据要过 Cloudflare + Turnstile，
+             所以必须借 FlareSolverr。三条信息对应这三件事。 -->
+        <SettingsCard title="LTX 资源库">
+          <SettingsRow>
+            <template #info>
+              <SettingsRowLabel
+                label="站点地址"
+                help-title="LTX 资源库"
+                help-text="LTX 影片的磁链 / ED2K 来自这一站。留空用默认地址。"
+              />
+            </template>
+            <template #control>
+              <AppInput v-model="draft.ltx_base" placeholder="https://ltxlib.dpdns.org" style="width: 260px" />
+            </template>
+          </SettingsRow>
+
+          <SettingsRow>
+            <template #info>
+              <SettingsRowLabel
+                label="同步码"
+                help-title="同步码"
+                help-text="这一站没有账号密码，认身份用的是「同步码」（sync code）。需要收藏 / 订阅等个人功能时填。留空 = 保持原样，不会清掉已存的。"
+              />
+            </template>
+            <template #control>
+              <div style="display: flex; gap: 8px; align-items: center">
+                <AppInput
+                  v-model="draft.ltx_sync_code"
+                  type="password"
+                  :placeholder="config?.ltx_has_sync_code ? '已配置（留空不修改）' : '未配置'"
+                  style="width: 260px"
+                />
+                <span class="jav-pill" :class="config?.ltx_has_sync_code ? 'jav-pill--active' : 'jav-pill--completed'">
+                  {{ config?.ltx_has_sync_code ? "已配置" : "未配置" }}
+                </span>
+              </div>
+            </template>
+          </SettingsRow>
+
+          <SettingsRow>
+            <template #info>
+              <SettingsRowLabel
+                label="trawl 地址"
+                help-title="trawl"
+                help-text="这一站有 Cloudflare 盾 + Turnstile 人机验证，靠自托管的 trawl 自动通过（FlareSolverr 过不了 Turnstile）。格式如 http://192.168.31.4:8191，留空 = 这一档不可用。"
+              />
+            </template>
+            <template #control>
+              <AppInput v-model="draft.ltx_trawl_url" placeholder="http://192.168.31.4:8191" style="width: 260px" />
+            </template>
+          </SettingsRow>
+
+          <SettingsRow>
+            <template #info>
+              <SettingsRowLabel
+                label="连通状态"
+                :help-text="
+                  config?.ltx_ready
+                    ? '已配置 trawl，可以过盾并取数据。'
+                    : '还没有填 trawl 地址，这一档取不到任何链接。'
+                "
+              />
+            </template>
+            <template #control>
+              <div style="display: flex; gap: 8px; align-items: center">
+                <span class="jav-pill" :class="config?.ltx_ready ? 'jav-pill--active' : 'jav-pill--completed'">
+                  {{ config?.ltx_ready ? "已就绪" : "缺 trawl" }}
+                </span>
+                <AppButton size="sm" variant="ghost" :disabled="testingLtx" @click="doTestLtx">
+                  {{ testingLtx ? "测试中…" : "测试连接" }}
+                </AppButton>
+              </div>
             </template>
           </SettingsRow>
         </SettingsCard>
@@ -1174,3 +1285,8 @@ onMounted(async () => {
     />
   </div>
 </template>
+
+
+
+
+

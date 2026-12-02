@@ -256,9 +256,34 @@ func (s *Service) runCheck(ctx context.Context, sub *domain.JavSubscription, run
 				emit(mg, false)
 			}
 
-			if sub.IncludeCommentLinks {
-				for _, mg := range s.commentMagnets(ctx, mv) {
+			// 评论区那条路。
+			//
+			// 「仅 LTX」时**也要跑**，但只取标了 LTX 的那些：订阅既然声明只要
+			// LTX，评论区里那些 LTX 分享（判据与挑选同源）就都该是候选，
+			// 而不该因为「没勾评论区链接」被整体挡在外面。
+			//
+			// 注意这与「评论区链接」开关是**叠加**关系，不是替代：
+			//   - 勾了开关 → 评论里所有链接都进（普通 + LTX）
+			//   - 没勾开关但选了「仅 LTX」→ 只进评论里的 LTX
+			//   - 两者都没有 → 评论区完全不参与
+			if sub.IncludeCommentLinks || sub.LTXMode == domain.JavLTXModeOnly {
+				for _, mg := range s.commentMagnets(ctx, mv, sub.LTXMode == domain.JavLTXModeOnly && !sub.IncludeCommentLinks) {
 					// 评论那条路：缺的元数据跳过不判。
+					emit(mg, true)
+				}
+			}
+
+			// LTX 资源库（详情页「LTX 链接」那一档）也进候选池。
+			//
+			// 只在订阅真的需要 LTX 时才去取（ltx_mode 非空）：那一档要走 trawl
+			// 过盾，一部片首次要十几秒，普通订阅不该为它付这个代价。
+			//
+			// 「仅 LTX」同样要取 —— 它的字面意思就是「只推 LTX」，而这一站
+			// 是 LTX 最纯的来源；不取的话它只能从评论区里捞，经常整轮空转。
+			if sub.LTXMode != "" {
+				for _, mg := range s.ltxMagnets(ctx, mv) {
+					// LTX 库那条路：与评论一样缺元数据（没有文件数/角标），
+					// 所以同样跳过不判。
 					emit(mg, true)
 				}
 			}
@@ -288,20 +313,24 @@ func (s *Service) runCheck(ctx context.Context, sub *domain.JavSubscription, run
 	return res, movies, nil
 }
 
-// sourceOfMagnet 把「磁链形状的东西」的 Source 归一到候选表认的两种取值。
+// sourceOfMagnet 把「磁链形状的东西」的 Source 归一到候选表认的取值。
 //
 // jav_magnets 那一列存的是来源站的标签（'javdb' / 'javbus'，见 catalog.go 的
-// ingestMagnets），评论合成的那个存 domain.JavSourceComment。候选表这边只有
-// 「空串 = 磁链表」与「comment = 评论区」两种，所以这里要把站名摁成空串 ——
-// 不然后端各处 `Source == domain.JavSourceComment` 的判断看着对、前端拿到的
-// 却是 "javdb"，两边对不上。
+// ingestMagnets），评论合成的那个存 domain.JavSourceComment，LTXI 库合成的
+// 存 domain.JavSourceLTX。候选表这边认三种：空串 = 磁链表，以及 comment / ltx。
+// 站名要摁成空串 —— 不然后端各处 `Source == domain.JavSourceComment` 的判断
+// 看着对、前端拿到的却是 "javdb"，两边对不上。
 //
-// 站名**不进候选表**是有意的：候选表那个字段的语义是「这条路是不是评论区来的」
-// （它决定记录页的「评论分享」标签与侧车的 from_comment），不是「从哪个站抓的」。
+// 站名**不进候选表**是有意的：候选表那个字段的语义是「这颗资源从哪条**渠道**
+// 来的」（它决定记录页的来源标签与侧车的 from_comment），不是「从哪个站抓的」。
 // 想知道站名就看 jav_magnets.source —— 那边才是磁链自己的归属。
 func sourceOfMagnet(mg *domain.JavMagnet) string {
-	if strings.EqualFold(strings.TrimSpace(mg.Source), domain.JavSourceComment) {
+	src := strings.TrimSpace(mg.Source)
+	switch {
+	case strings.EqualFold(src, domain.JavSourceComment):
 		return domain.JavSourceComment
+	case strings.EqualFold(src, domain.JavSourceLTX):
+		return domain.JavSourceLTX
 	}
 	return ""
 }
@@ -366,7 +395,11 @@ func (s *Service) buildCandidate(
 		// 正文与展示名另有**否定闸**（「求 LTX」「不是 LTX」判否，见 quality.ltxNegated），
 		// 链接自带的文件名不受它影响 —— 那是发布者对文件的标注，正文推翻不了。
 		// 它不参与打分，只在挑选那一步被 ltx_mode 读（见 push.go 的 pickCandidate）。
-		{quality.LTXMarked(mg.Magnet, mg.Name, mg.CommentText, resSource == domain.JavSourceComment), domain.JavQualityLTX},
+		//
+		// 来源是 **LTX 资源库**时**无条件为真**：那一站收录的全是 LTX 修复版，
+		// 文件名里未必带 `_LTX_`（例如 `IPX-811_restored_Jasna_0.11.3.mp4`），
+		// 靠名字判会漏掉一大半。这是站方事实，比任何名字推断都硬。
+		{resSource == domain.JavSourceLTX || quality.LTXMarked(mg.Magnet, mg.Name, mg.CommentText, resSource == domain.JavSourceComment), domain.JavQualityLTX},
 	} {
 		if t.on {
 			tagList = append(tagList, t.name)

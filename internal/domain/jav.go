@@ -94,6 +94,13 @@ const (
 // 只有「来自影片评论区分享」这一种需要标记。
 const JavSourceComment = "comment"
 
+// JavSourceLTX 表示这颗资源来自 **LTX 资源库**（详情页「LTX 链接」那一档）。
+//
+// 与 JavSourceComment 分开记：两者都不是磁链表抓来的，但来源性质不同 ——
+// 评论是用户贴的（有正文 / 分享者），LTX 库是站方收录的（无正文）。
+// 记录页据此显示不同的来源标签；订阅挑选那条路两边都当「非磁链表来源」处理。
+const JavSourceLTX = "ltx"
+
 // 番号类型，对应 JAVDB 的 movie type。
 const (
 	JavTypeCensored   = "0" // 有码
@@ -606,6 +613,18 @@ type JavMovieRepository interface {
 	// 「没找到侧车」要不要记由调用方判断：从没推送过的记（将来推送时写的是当时的库，
 	// 本来就是新的），推送过却没找到的**不记**（那份 json 还在网盘上，等同步下来再补）。
 	MarkSidecarSynced(ctx context.Context, movieID string) error
+
+	// PendingLTXSweep 取「还没查过 LTX / 查得太旧」的影片（见 jav.ltxSweepOnce）。
+	//
+	// 判据是**上一次查 LTX 的时间**（ltx_checked_at 列），不是「有没有 ltx 行」：
+	// 一部片在 LTX 站没收录时也是零行，按行数判会让它每轮都被重新取出来，
+	// 把「确实没有」的那部分反复问一遍，白占 trawl 唯一的浏览器池。
+	//
+	// 排序：最近看过的优先（与评论扫同一条思路），值钱的先长出来。
+	PendingLTXSweep(ctx context.Context, limit int, recheckAfter time.Duration) ([]*JavMovie, error)
+
+	// MarkLTXChecked 记下这批影片「刚查过 LTX」（成功失败都记，否则会反复重查）。
+	MarkLTXChecked(ctx context.Context, movieIDs []string) error
 
 	// PendingDetailMovieIDs 取「**从没抓过详情**」的影片 id（raw_json 为空），
 	// 最近碰过的优先。给后台详情回填循环用（见 jav/loops.go 的 detailBackfillLoop）。

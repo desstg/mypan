@@ -2,12 +2,14 @@ package jav
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"litepan/internal/domain"
 	"litepan/internal/jav/commentlink"
+	"litepan/internal/jav/ltx"
 	"litepan/internal/jav/quality"
 )
 
@@ -42,11 +44,22 @@ type CommentShareView struct {
 	ResolutionBadge string `json:"resolution_badge"`
 	Uncensored      bool   `json:"uncensored"`
 	Subtitle        bool   `json:"subtitle"`
-	// LTX 表示这一条是 LTX 修复版。判据与自动挑选那一路**同一个函数**
-	// （quality.LTXMarked：链接文件名 / 展示名 / 正文任一命中都算；
-	// 正文与展示名另有否定闸，「求 LTX」「不是 LTX」判否，链接名不受影响），
+	// LTX 表示这一条是 LTX 修复版。
+	//
+	// 判据分两档，**取决于来源**：
+	//   - 来源是 **LTX 资源库**（FromLTXLib=true）：**一律为真**。那一站收录的
+	//     全是 LTX 版，文件名常常不带 `_LTX_`（`VDD-211_restored_Jasna.mp4`
+	//     这种），靠名字判会漏掉一大半 —— 站方事实比名字推断硬。
+	//   - 来源是评论 / 磁链表：走 quality.LTXMarked（链接名 / 展示名 / 正文
+	//     任一命中；正文与展示名另有否定闸，「求 LTX」「不是 LTX」判否）。
+	//
 	// 所以界面上看到的角标与订阅挑不挑它是同一个结论。
 	LTX bool `json:"ltx"`
+	// FromLTXLib 表示这条来自 LTX 资源库（而不是评论区或磁链表）。
+	//
+	// 它决定上面 LTX 的判据走哪一档：库里的一律算 LTX，不看不看文件名。
+	// 前端不需要它，但导出给接口无害 —— 排查「这条为什么算 LTX」时有用。
+	FromLTXLib bool `json:"from_ltx_lib,omitempty"`
 }
 
 // reviewPagesToIngest 是「评论区分享」第一次打开时往上游翻几页评论。
@@ -201,6 +214,79 @@ func (s *Service) ensureReviews(ctx context.Context, movieID string, refresh boo
 	return lastErr
 }
 
+// MagnetViewToShare 把磁链 tab 的一颗**LTX 资源**转成「LTX 链接」那一档的卡片。
+//
+// 详情页用它做分流：磁链表里带 LTX 标记的（`VDD-211-LTX` 这类）应当出现在
+// 「LTX 链接」tab，而不是躺在「磁力链接」里。两个 tab 摆的是同一种东西，
+// 「是不是 LTX」不该取决于它从哪个站抓来（2026-12-01 用户要求）。
+//
+// Sharer / SharerID 留空：磁链表没有「谁贴的」这回事，前端那一行会因此不渲染。
+func MagnetViewToShare(mv MagnetView) CommentShareView {
+	return CommentShareView{
+		URI:             mv.Magnet,
+		Kind:            KindLabelOf(mv.Magnet),
+		Name:            mv.Name,
+		SizeText:        mv.SizeText,
+		SizeBytes:       mv.SizeBytes,
+		HasSize:         mv.SizeBytes > 0,
+		Date:            mv.Date,
+		Resolution:      mv.Resolution,
+		ResolutionBadge: mv.ResolutionBadge,
+		Uncensored:      mv.Uncensored,
+		Subtitle:        mv.Subtitle,
+		// 这一档里每一条都该是 LTX —— 它就是分流进来的依据。
+		LTX: true,
+	}
+}
+
+// KindLabelOf 判协议：magnet | ed2k，与 ltx.KindOf 同一套取值。
+func KindLabelOf(uri string) string {
+	u := strings.ToLower(strings.TrimSpace(uri))
+	switch {
+	case strings.HasPrefix(u, "magnet:"):
+		return "magnet"
+	case strings.HasPrefix(u, "ed2k://"):
+		return "ed2k"
+	}
+	return ""
+}
+
+// sharesToMagnetViews 把「评论区分享」里**没标 LTX** 的那些转成磁链 tab 的卡片形状。
+//
+// # 为什么要转，而不是让前端两边各画一套
+//
+// 磁链 tab 与「LTX 链接」tab 摆的是**同一种东西**（一条可推送的链接），
+// 但两边的数据形状不同：MagnetView 读 mg.magnet / mg.btih / mg.source_label，
+// CommentShareView 读 sh.uri / sh.sharer。让前端按来源分支渲染等于把
+// 「两种卡片长得一样」这件事写成两份代码，迟早一处改了另一处没改。
+//
+// 所以统一在这里转成 MagnetView —— 前端磁链 tab 那边**一行都不用动**。
+//
+// 转过去会丢掉「分享者」那一行（MagnetView 没有这个字段）。这是有意的：
+// 那个 tab 的语义是「这部片能下的资源」，不该出现谁贴的这种社交信息。
+func sharesToMagnetViews(shares []CommentShareView) []MagnetView {
+	out := make([]MagnetView, 0, len(shares))
+	for _, sh := range shares {
+		btih := quality.ExtractBtih(sh.URI)
+		out = append(out, MagnetView{
+			Btih:            btih,
+			Name:            sh.Name,
+			Magnet:          sh.URI,
+			SizeText:        sh.SizeText,
+			SizeBytes:       sh.SizeBytes,
+			Date:            sh.Date,
+			Resolution:      sh.Resolution,
+			ResolutionBadge: sh.ResolutionBadge,
+			Uncensored:      sh.Uncensored,
+			Subtitle:        sh.Subtitle,
+			// 来源标「评论」：磁链 tab 里这几条与 JAVDB/JAVBUS 抓来的不同源，
+			// 标出来用户才知道「这条是别人贴的、不是站方的磁链表」。
+			SourceLabel: "评论",
+		})
+	}
+	return out
+}
+
 // dateOnly 取时间戳的日期部分，与源码 `(r["created_at"] or "")[:10]` 一致。
 //
 // 上游给的 created_at 可能是 "2024-01-01 12:34:56"，也可能是 RFC3339 的
@@ -211,6 +297,62 @@ func dateOnly(ts string) string {
 		return ts[:10]
 	}
 	return ts
+}
+
+// ltxMagnets 把 LTX 资源库（详情页「LTX 链接」那一档）的链接转成候选来源。
+//
+// # 为什么它必须进候选池（2026-12-01 用户要求）
+//
+// LTX 站收录的**全是 LTX 修复版**，是最纯的 LTX 来源。以前订阅只从
+// 「磁链表 + 本地评论」取候选，于是：
+//   - 「LTX 优先」挑不到它们（评论里未必有人贴过同一颗）；
+//   - 「仅 LTX」经常整轮空转（评论里那几条早推完了）。
+// 用户把 LTX 链接单独做成一档之后，订阅这条链路必须也看见它，
+// 否则「仅 LTX」等于只认评论区 —— 与它字面意思不符。
+//
+// # 与 commentMagnets 的关系
+//
+// 两者都是「非磁链表的来源」，但**语义不同**：评论是用户贴的（有正文、
+// 有分享者），LTX 库是站方的（没有正文）。所以 Source 都记成
+// JavSourceComment 之外的一个新值 —— 见 domain.JavSourceLTX。
+// 这样记录页能分辨「这条是 LTX 库来的」而不是「某个用户分享的」。
+//
+// 有网络请求：LTXLinks 会去打 trawl（首次过盾十几秒）。所以只在
+// **订阅真的需要 LTX** 时才调 —— 判据是 sub.LTXMode 非空
+// （见 check.go 的调用处），不给普通订阅平白加一次外网往返。
+func (s *Service) ltxMagnets(ctx context.Context, mv *domain.JavMovie) []*domain.JavMagnet {
+	if mv == nil || strings.TrimSpace(mv.Number) == "" {
+		return nil
+	}
+	shares, err := s.LTXLinks(ctx, mv.Number, mv.NumberLetter)
+	if err != nil {
+		// 抓不到不该让这一部没候选（磁链表那一批已经落过了）。
+		if !errors.Is(err, ltx.ErrNeedVerify) {
+			s.logWarn("jav ltx candidates failed", "movie", mv.ID, "err", err)
+		}
+		return nil
+	}
+	out := make([]*domain.JavMagnet, 0, len(shares))
+	for _, sh := range shares {
+		if strings.TrimSpace(sh.URI) == "" {
+			continue
+		}
+		btih := quality.ExtractBtih(sh.URI)
+		out = append(out, &domain.JavMagnet{
+			Fingerprint: quality.MagnetFingerprint(btih, sh.URI, sh.Name),
+			Btih:        btih,
+			MovieID:     mv.ID,
+			Code:        mv.Number,
+			Name:        sh.Name,
+			SizeText:    sh.SizeText,
+			SizeBytes:   sh.SizeBytes,
+			HasSize:     sh.HasSize,
+			Magnet:      sh.URI,
+			Source:      domain.JavSourceLTX,
+			// CommentText 留空：LTX 库没有评论正文，LTX 标记由 Source 直接表明。
+		})
+	}
+	return out
 }
 
 // ————————————————————— 分享者 —————————————————————
@@ -472,7 +614,12 @@ func (s *Service) RelatedLists(ctx context.Context, movieID string) ([]RelatedLi
 const relatedListLimit = 60
 
 // commentMagnets 把这部影片**本地已有**的评论里贴出的链接，在内存里转成磁链形状，
-// 供 runCheck 当成候选来源（见订阅上的 include_comment_links 开关）。
+// 供 runCheck 当成候选来源。
+//
+// ltxOnly 为 true 时只返回**标了 LTX** 的那些（判据与挑选那一步同一个
+// quality.LTXMarked）。它给「仅 LTX」用：订阅一旦声明只要 LTX，评论区里
+// 那些普通分享就没有意义 —— 收进来只会在合格判定里白跑一遍、在候选表里
+// 占一行，最后还是被 ltxCandidates 筛掉。
 //
 // 三条必须守住的约定：
 //
@@ -487,7 +634,7 @@ const relatedListLimit = 60
 //     就**再也不会去 JAVBUS 抓磁链**了。
 //  3. HasHD / HasSub 一律 false —— commentlink.Link 里本来就没有上游角标。
 //     与展示路径 toCommentShareView 完全同源（它也传 false/false）。
-func (s *Service) commentMagnets(ctx context.Context, mv *domain.JavMovie) []*domain.JavMagnet {
+func (s *Service) commentMagnets(ctx context.Context, mv *domain.JavMovie, ltxOnly bool) []*domain.JavMagnet {
 	reviews, err := s.reviews.ListByMovieAll(ctx, mv.ID)
 	if err != nil {
 		// 读不到评论不该让这部片没候选：JAVBUS 那一轮已经落过了。
@@ -538,7 +685,24 @@ func (s *Service) commentMagnets(ctx context.Context, mv *domain.JavMovie) []*do
 			out = append(out, mg)
 		}
 	}
-	return out
+	if !ltxOnly {
+		return out
+	}
+	// 「仅 LTX」：只留标了 LTX 的那些。
+	//
+	// 判据与 buildCandidate / push.ltxCandidates **同一个函数、同样的入参形状**，
+	// 所以这里留下的与那边最终会被选中的是同一批 —— 不会出现「收进来了却被筛掉」
+	// 或「这里滤掉了那边本来要的」。
+	//
+	// 正文要一起喂（isComment=true）：分享者常把「LTX 模型」写在正文里、
+	// 链接名保持原样，只看名字会漏。
+	kept := make([]*domain.JavMagnet, 0, len(out))
+	for _, mg := range out {
+		if quality.LTXMarked(mg.Magnet, mg.Name, mg.CommentText, true) {
+			kept = append(kept, mg)
+		}
+	}
+	return kept
 }
 
 // joinCommentBodies 把同一条链接在多条评论里的正文拼成一串。
@@ -559,3 +723,4 @@ func joinCommentBodies(a, b string) string {
 	}
 	return a + " " + b
 }
+

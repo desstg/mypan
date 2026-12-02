@@ -116,6 +116,11 @@ func (s *Service) startLoops(ctx context.Context) {
 	// 给**从没抓过详情**的影片补详情（见 detailBackfillLoop）。
 	// 这是全模块唯一一条会大量打上游的后台活：默认关，打开后按每轮时间预算慢慢跑。
 	go s.detailBackfillLoop(ctx, gate)
+	// 详情页排进来的「查这部片的 LTX 链接」（见 ltxWarmLoop）。
+	//
+	// 与详情回填相反：**它默认就是开的**（只要配了 trawl）。理由很简单 ——
+	// 详情页打开时只读缓存、不现查，没有这条循环，LTX 那一档就永远是空的。
+	go s.ltxWarmLoop(ctx, gate)
 }
 
 // ————————————————————— 详情回填（会打上游）————————————————————

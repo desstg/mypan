@@ -984,6 +984,73 @@ func (r *javMovieRepo) MarkSidecarSynced(ctx context.Context, movieID string) er
 	return wrapDB(err)
 }
 
+// ————————————————————— LTX 扫描记账 —————————————————————
+
+// PendingLTXSweep 取「还没查过 LTX / 查得太旧」的影片。
+//
+// 判据是 **ltx_checked_at 这一列**，而不是「jav_magnets 里有没有 ltx 行」：
+// 一部片在 LTX 站没收录时也是零行，按行数判会让它每轮都被重新取出来，
+// 把「确实没有」的那部分反复问一遍，白白占着 trawl 唯一的浏览器池。
+//
+// 排序与评论扫同一条思路：**最近看过的优先**（last_viewed_at 有值就用它，
+// 否则用 fetched_at）—— 5500 部一次铺不完，先把用户关心的铺出来。
+func (r *javMovieRepo) PendingLTXSweep(ctx context.Context, limit int, recheckAfter time.Duration) ([]*domain.JavMovie, error) {
+	// recheckAfter 折成 SQLite 的 datetime 修饰符（如 "-24h"）。
+	// 负数：checked_at 要**早于** now-24h 才算「太旧」。
+	modifier := "-" + recheckAfter.Round(time.Second).String()
+	rows, err := r.db.read.QueryContext(ctx, `
+SELECT id FROM jav_movies
+ WHERE number <> ''
+   AND (ltx_checked_at = '' OR ltx_checked_at < datetime('now', ?))
+ ORDER BY COALESCE(NULLIF(last_viewed_at, ''), fetched_at) DESC, id
+ LIMIT ?`, modifier, clampLimit(limit, 20))
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+
+	ids := make([]*domain.JavMovie, 0, 24)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, wrapDB(err)
+		}
+		// 只带 id 出来就够：调用方只需要番号（去 LTX 站查）。
+		// 但 MarkLTXChecked 与日志要用 number，所以再取一次整行太浪费 ——
+		// 用 Get 补齐（主键查询，微秒级，且这批只有 20 部）。
+		m, gerr := r.Get(ctx, id)
+		if gerr != nil || m == nil {
+			continue
+		}
+		ids = append(ids, m)
+	}
+	return ids, wrapDB(rows.Err())
+}
+
+// MarkLTXChecked 记下这批影片「刚查过 LTX」。
+//
+// 批量 UPDATE，一条 SQL 搞定 —— 单条刷 20 次在 NAS 的慢盘上会明显拖时间。
+func (r *javMovieRepo) MarkLTXChecked(ctx context.Context, movieIDs []string) error {
+	if len(movieIDs) == 0 {
+		return nil
+	}
+	placeholders := make([]string, 0, len(movieIDs))
+	args := make([]any, 0, len(movieIDs))
+	for _, id := range movieIDs {
+		if v := strings.TrimSpace(id); v != "" {
+			placeholders = append(placeholders, "?")
+			args = append(args, v)
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil
+	}
+	_, err := r.db.write.ExecContext(ctx,
+		`UPDATE jav_movies SET ltx_checked_at=CURRENT_TIMESTAMP WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+		args...)
+	return wrapDB(err)
+}
+
 // MarkSwept 记下这部片的评论已经扫过一遍（见 domain 里那条注释）。
 // 重复标记是幂等的，只刷新时间。
 func (r *javReviewRepo) MarkSwept(ctx context.Context, movieID string) error {
@@ -1236,3 +1303,4 @@ func maxInt(a, b int) int {
 	}
 	return b
 }
+

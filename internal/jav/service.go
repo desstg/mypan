@@ -28,6 +28,7 @@ import (
 	"litepan/internal/eventbus"
 	"litepan/internal/jav/javbus"
 	"litepan/internal/jav/javdb"
+	"litepan/internal/jav/ltx"
 	"litepan/internal/jav/synopsis"
 	"litepan/internal/settings"
 	"litepan/pkg/singleflight"
@@ -63,6 +64,8 @@ type Service struct {
 	settings *settings.Service
 	bus      *eventbus.Bus
 	log      *slog.Logger
+	// dataDir 是数据目录。LTX 那一档要用它放浏览器 profile（Turnstile 的票）。
+	dataDir string
 
 	offline OfflinePusher
 	folders FolderStore
@@ -92,6 +95,21 @@ type Service struct {
 	dbKey      string
 	busClient  *javbus.Client
 	busKey     string
+	// ltxClient 是 LTX 资源库客户端（详情页「LTX 链接」那一档）。
+	//
+	// 单独一份而不是塞进 dbClient：它打的是**另一个站**，走 FlareSolverr，
+	// 还有自己的 ECDH 会话要维持 —— 与 JAVDB 那条链路没有任何共享状态。
+	ltxClientCached *ltx.Client
+	ltxKey          string
+	// ltxMu / ltxCache 是「某部片的 LTX 链接」的短期缓存（见 ltx_links.go）。
+	ltxMu    sync.Mutex
+	ltxCache map[string]ltxCacheEntry
+	// ltxQueueMu / ltxQueue 是「待查 LTX 的番号」队列。
+	//
+	// 详情页只排不查（见 catalog.go 那段注释）：查一次要走 trawl，
+	// 叠在打开详情上就是二十几秒。队列由 ltxWarmLoop 后台消费。
+	ltxQueueMu sync.Mutex
+	ltxQueue   map[string][]string
 	srvClients map[int64]*serverClientRef
 
 	// rankMu / rankCache 是榜单的短期缓存（见 catalog.go 的 rankCacheTTL）。

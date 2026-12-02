@@ -256,17 +256,22 @@ func normalizeQualities(values []string) ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
-
 // normalizeLTXMode 归一 LTX 挑选策略。
 //
 // 两件事：
 //  1. **非法取值报错** —— 与 `download_mode` / `subfolder_mode` 同一取向，
 //     静默降级会让人以为开关生效了；
-//  2. **前提不成立时归一成空串，而不是报错** —— 这个开关只有「勾了评论区链接」
-//     且「质量勾了破解」时才可用（见 JavSubscribePanel 里那两颗 chip 的 disabled 条件）。
-//     前端若因为用户先把「破解」取消勾选而带着一个旧值提交上来，报错会让整个保存失败，
-//     而用户的意图明明很清楚：那两个前提都没了，这个策略自然不成立。
-//     归一成空串与他在界面上看到的状态一致。
+//  2. **前提不成立时归一成空串，而不是报错** —— 唯一前提是「质量勾了破解」
+//     （见 JavSubscribePanel 里那两颗 chip 的 disabled 条件）。前端若因为用户
+//     先把「破解」取消勾选而带着旧值提交上来，报错会让整个保存失败，
+//     而用户的意图明明很清楚：前提没了，这个策略自然不成立。
+//
+// ⚠️ 2026-12-01 改：**不再要求「评论区链接」开关**。
+//
+// 以前 LTX 只可能来自评论区（分享者在评论里贴链接），所以那个开关是硬前提。
+// 现在详情页把 LTX 单独做成了「LTX 链接」档，候选来自 LTX 资源库本身 ——
+// 那条路与「评论区链接」开关无关（见 check.go：ltx_mode 非空即取）。
+// 继续要求它会让用户在界面上看到「勾了破解，两颗 chip 还是灰的」而无从下手。
 func normalizeLTXMode(raw string, includeCommentLinks bool, qualities []string) (string, error) {
 	mode := strings.ToLower(strings.TrimSpace(raw))
 	if mode == "" {
@@ -275,9 +280,9 @@ func normalizeLTXMode(raw string, includeCommentLinks bool, qualities []string) 
 	if _, ok := ValidLTXModes[mode]; !ok {
 		return "", fmt.Errorf("LTX 策略无效：%s", raw)
 	}
-	if !includeCommentLinks {
-		return "", nil
-	}
+	// includeCommentLinks 保留在签名里：调用方与测试都还传它，而且它仍决定
+	// 「评论区那条路要不要跑」。只是它不再是 LTX 策略的前提。
+	_ = includeCommentLinks
 	uncensored := false
 	for _, q := range qualities {
 		if q == "uncensored" {

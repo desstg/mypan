@@ -2,6 +2,7 @@ package jav
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -255,6 +256,44 @@ func TestRelatedListsReportsFailure(t *testing.T) {
 //
 // 表头上的数字要是等点开那一档才跳上来，用户会先看到「分享 0」——
 // 而它其实有内容。所以详情响应里直接带上分享与关联清单。
+// TestDetailTabsAreNeverNil 详情里那几个数组字段**永远不是 nil**。
+//
+// 2026-12-01 踩过：一部没有 LTX 链接的片子（CJOD-553）详情返回
+// `"comment_shares": null`，前端 `detail.comment_shares.length` 直接抛
+// 「Cannot read properties of null (reading 'length')」，整个抽屉渲染失败。
+// 表现是「有些影片点开是空白」，而且只在没有 LTX 的片子上出现 ——
+// 有链接时切片非 nil，恰好躲过去，所以更隐蔽。
+//
+// 这条测试直接查 JSON 文本：Go 的 nil 切片序列化成 `null`，比对 len() 更贴近
+// 真实故障（len(nil) == 0，断言长度是发现不了的）。
+func TestDetailTabsAreNeverNil(t *testing.T) {
+	f := newCatalogFixture(t)
+	// 什么都不种：没有磁链、没有评论、没有 LTX 链接 —— 正是最容易返回 nil 的形态。
+	seedMovie(t, f, "m1", "CJOD-553", "甲", nil)
+
+	detail, err := f.svc.Detail(context.Background(), "m1", false)
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, key := range []string{"magnets", "comment_shares", "actors", "preview_images", "relative_movies"} {
+		v, ok := probe[key]
+		if !ok {
+			continue
+		}
+		if string(v) == "null" {
+			t.Errorf("%s 序列化成了 null，前端读 .length 会崩", key)
+		}
+	}
+}
+
 func TestDetailCarriesTabCounts(t *testing.T) {
 	f := newCatalogFixture(t)
 	ctx := context.Background()
@@ -278,11 +317,16 @@ func TestDetailCarriesTabCounts(t *testing.T) {
 		t.Fatalf("Detail: %v", err)
 	}
 
-	if len(detail.Magnets) != 2 {
-		t.Errorf("磁链 tab 数 = %d, want 2", len(detail.Magnets))
+	// 2026-12-01 起两条 tab 的分工变了：
+	//   - 「磁力链接」 = 磁链表 + 评论区里**没标 LTX** 的分享
+	//   - 「LTX 链接」 = LTX 资源库 + 评论区里**标了 LTX** 的分享
+	// 这里那条评论链接的文件名没有 `_LTX_`（正文也没有），所以它是普通资源，
+	// 应当出现在磁链 tab 里；分享 tab 因此是 0 条。
+	if len(detail.Magnets) != 3 {
+		t.Errorf("磁链 tab 数 = %d, want 3（2 颗磁链表 + 1 条非 LTX 评论分享）", len(detail.Magnets))
 	}
-	if len(detail.CommentShares) != 1 {
-		t.Errorf("分享 tab 数 = %d, want 1（只有一条评论带链接）", len(detail.CommentShares))
+	if len(detail.CommentShares) != 0 {
+		t.Errorf("LTX 链接 tab 数 = %d, want 0（那条评论分享没标 LTX）", len(detail.CommentShares))
 	}
 	// 关联清单**不**在详情里：那一档是点开表头才去拉的。
 	if f.db.relatedCalls != 0 {
@@ -818,3 +862,4 @@ func TestPushRejectsUnknownScheme(t *testing.T) {
 		t.Errorf("被拒的链接不该提交到网盘，got %d 次", len(off.calls))
 	}
 }
+

@@ -549,6 +549,9 @@ func NewRouter(d Deps) http.Handler {
 				r.Put("/config", h.updateJavConfig)
 				r.Post("/config/login", h.loginJav)
 				r.Post("/config/test-connection", h.testJavConnection)
+				// LTX 资源库单独一个测试端点：它走 FlareSolverr + 自建加密协议，
+				// 失败原因与 JAVDB 那条完全不是一回事。
+				r.Post("/config/test-ltx", h.testJavLTX)
 				r.Post("/config/nodes/test", h.testJavNodes)
 
 				// 图片代理。上游封面是 XOR 混淆的、Content-Type 也是 octet-stream，

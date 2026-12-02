@@ -238,6 +238,26 @@ const (
 	KeyJavSiteBase   = "jav_site_base"
 	KeyJavAPINodes   = "jav_api_nodes"
 	KeyJavJavbusBase = "jav_javbus_base"
+	// —— LTX 资源库（Jasna-LTX）——
+	//
+	// 详情页「LTX 链接」那一档的数据源。它不提供账号密码登录，用的是
+	// **同步码（sync code）**：一串服务器发的凭据，用来认「这是不是同一个浏览器」。
+	//
+	// ⚠️ 这一站有 Cloudflare + Turnstile + 自建加密三层防护，**必须有 trawl**
+	// 才能取到数据。trawl 的会话会自动过 Turnstile（FlareSolverr 过不了）。
+	KeyJavLTXBase = "jav_ltx_base"
+	// KeyJavLTXSyncCode 是同步码。Sensitive：它等同于登录凭据。
+	KeyJavLTXSyncCode = "jav_ltx_sync_code"
+	// KeyJavLTXTrawlURL 是 trawl 服务地址（如 http://192.168.31.4:8191）。
+	//
+	// 与 strm_flaresolverr_url 分开一个键：那个是刮削用的通用出口，这个专供
+	// LTX 那一档 —— 两者可能指向不同实例，也可能只有一个被启用。
+	KeyJavLTXTrawlURL = "jav_ltx_trawl_url"
+	// KeyJavLTXUseProxy 控制 trawl 出网要不要走全局代理。
+	//
+	// ⚠️ 实测**必须开**：trawl 直连本站会被判 `datacenter-ip-blocked`
+	// （拿到 cf_clearance 但跳转永远不完成）。默认 true。
+	KeyJavLTXUseProxy = "jav_ltx_use_proxy"
 	// KeyJavThePornDBKey 是 theporndb（**欧美片**的官方 API）的密钥。
 	//
 	// 键名留在 jav_ 下是因为它确实是番号刮削的键；但**它只在「海报墙 → 设置 →
@@ -781,6 +801,16 @@ func defaultSpecs() []Spec {
 		// 顶上）。默认因此用镜像域名：留 javdb.com 会让「清单里的影片」「演员/系列/
 		// 片商/导演的作品」两档永远是空的，而界面上看不出任何异常。
 		{Key: KeyJavSiteBase, Type: TypeString, Default: "https://javdb580.com", Hidden: true},
+		// —— LTX 资源库 ——
+		//
+		// 站点地址（可在设置里换镜像）+ 同步码 + FlareSolverr 会话名。
+		// 同步码 Sensitive：它等同于登录凭据，下发时掩码。
+		{Key: KeyJavLTXBase, Type: TypeString, Default: "https://ltxlib.dpdns.org", Hidden: true},
+		{Key: KeyJavLTXSyncCode, Type: TypeString, Default: "", Sensitive: true, Hidden: true},
+		// trawl 地址（内网地址，不是密钥）。空 = 这一档不可用。
+		{Key: KeyJavLTXTrawlURL, Type: TypeString, Default: "", Hidden: true},
+		// 默认开：直连会被 Cloudflare 判机房 IP（见键定义处）。
+		{Key: KeyJavLTXUseProxy, Type: TypeBool, Default: "true", Hidden: true},
 		// 默认开代理：JAVDB 与 JAVBUS 都是境外站，国内直连基本不通。
 		// 这是与网盘搜索相反的一侧 —— 那个站是国内的，默认 false。
 		{Key: KeyJavUseProxy, Type: TypeBool, Default: "true", Hidden: true},

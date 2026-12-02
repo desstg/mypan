@@ -270,18 +270,20 @@ defineExpose(
         </SettingsRow>
         <SettingsRow :show-changed-badge="true" :changed="isFieldChanged('flaresolverr_url')">
           <template #info>
-            <div class="settings-row__label">FlareSolverr 地址</div>
-            <SettingsHelpTooltip title="破解站点防护（Cloudflare 盾 / 年龄确认墙）">
-              有些站点普通请求过不去：<code>freejavbt</code> 要过 Cloudflare 盾、
-              <code>dmm</code> 要过年龄确认墙。填上 FlareSolverr 的地址后，刮削会在
-              「直连 → 代理」都失败时**最后**请它用真浏览器去取（一次几十秒，所以是最后一段）。
+            <div class="settings-row__label">trawl 地址</div>
+            <SettingsHelpTooltip title="用 trawl 破解站点防护（Cloudflare 盾 / 年龄确认墙）">
+              本项目用 <strong>trawl</strong>（<code>ghcr.io/germondai/trawl</code>）过盾，
+              也兼容 FlareSolverr 的 <code>/v1</code> 接口。
               <br /><br />
-              格式：<code>http://主机:8191</code>（FlareSolverr 默认端口 8191）。
+              <code>freejavbt</code> 要过 Cloudflare 盾、<code>dmm</code> 要过年龄确认墙。
+              填上 trawl 的地址后，刮削会在「直连 → 代理」都失败时**最后**请它用真浏览器去取。
+              <br /><br />
+              格式：<code>http://主机:8191</code>（trawl 默认端口 8191）。
               <strong>留空 = 不启用</strong> —— 那两家站补不上，其它档不受影响。
             </SettingsHelpTooltip>
           </template>
           <template #control>
-            <AppInput v-model="settings.flaresolverr_url" placeholder="http://127.0.0.1:8191" :ignore-autofill="true" />
+            <AppInput v-model="settings.flaresolverr_url" placeholder="http://192.168.31.4:8191" :ignore-autofill="true" />
           </template>
         </SettingsRow>
         <SettingsRow :show-changed-badge="true" :changed="isFieldChanged('translate_enabled')">

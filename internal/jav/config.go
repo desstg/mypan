@@ -47,6 +47,18 @@ type ConfigView struct {
 	// 它们都得抓官网 HTML（上游 API 没有「按 id 取作品」的接口）。
 	// 空串表示用内置默认（镜像域名 javdb580.com）。
 	SiteBase string `json:"site_base"`
+	// —— LTX 资源库（详情页「LTX 链接」那一档）——
+	//
+	// 它不提供账号密码登录，用的是**同步码**（sync code）：站点发的一串凭据，
+	// 用来认「是不是同一个浏览器」。所以这里只有地址 + 「有没有配过同步码」，
+	// 同步码本身**从不回传**（与 password/token 同样的处理）。
+	//
+	// LTXReady 表示「trawl 配没配」—— 没配的话这一档整体不可用，
+	// 界面上要能直白地告诉用户原因，而不是让他对着空列表猜。
+	LTXBase     string `json:"ltx_base"`
+	LTXHasCode  bool   `json:"ltx_has_sync_code"`
+	LTXTrawlURL string `json:"ltx_trawl_url"`
+	LTXReady    bool   `json:"ltx_ready"`
 	UseProxy bool   `json:"use_proxy"`
 	// ProxyReady 是「用户自己配了代理并且开着」，仅供界面回显开关状态。
 	ProxyReady bool `json:"proxy_ready"`
@@ -140,6 +152,11 @@ type ConfigInput struct {
 	APIBase       string `json:"api_base"`
 	JavbusBase    string `json:"javbus_base"`
 	SiteBase      string `json:"site_base"`
+	// LTXBase / LTXSyncCode / LTXTrawlURL 是 LTX 资源库那一档。
+	// LTXSyncCode 空串 = 不修改（与 password/token 同一约定）。
+	LTXBase     string `json:"ltx_base"`
+	LTXSyncCode string `json:"ltx_sync_code"`
+	LTXTrawlURL string `json:"ltx_trawl_url"`
 	UseProxy      bool   `json:"use_proxy"`
 	MinIntervalMS *int   `json:"min_interval_ms"`
 	RequestGapMS  *int   `json:"request_gap_ms"`
@@ -219,6 +236,12 @@ func (s *Service) Config(ctx context.Context) (ConfigView, error) {
 		APINodes:       s.apiNodes(),
 		JavbusBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavJavbusBase)),
 		SiteBase:       strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavSiteBase)),
+		LTXBase:        strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
+		LTXHasCode:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXSyncCode)) != "",
+		LTXTrawlURL:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)),
+		// 这一档要过 Cloudflare + Turnstile，没有 FlareSolverr 就取不到数据。
+		// 界面据此决定要不要显示「先去配 FlareSolverr」的提示。
+		LTXReady: strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)) != "",
 		UseProxy:       s.settings.Bool(settings.KeyJavUseProxy),
 		ProxyReady:     s.useProxy(),
 		EffectiveProxy: s.effectiveProxyLabel(),
@@ -392,6 +415,8 @@ func (s *Service) UpdateConfig(ctx context.Context, in ConfigInput) error {
 		settings.KeyJavAPIBase:             strings.TrimSpace(in.APIBase),
 		settings.KeyJavJavbusBase:          strings.TrimSpace(in.JavbusBase),
 		settings.KeyJavSiteBase:            strings.TrimSpace(in.SiteBase),
+		settings.KeyJavLTXBase:             strings.TrimSpace(in.LTXBase),
+		settings.KeyJavLTXTrawlURL:          strings.TrimSpace(in.LTXTrawlURL),
 		settings.KeyJavUseProxy:            boolString(in.UseProxy),
 		settings.KeyJavDefaultParentID:     strings.TrimSpace(in.DefaultParentID),
 		settings.KeyJavDefaultPath:         strings.TrimSpace(in.DefaultDisplayPath),
@@ -406,6 +431,10 @@ func (s *Service) UpdateConfig(ctx context.Context, in ConfigInput) error {
 	}
 	if v := strings.TrimSpace(in.Token); v != "" {
 		patch[settings.KeyJavToken] = v
+	}
+	// 同步码同理：它是 LTX 站的登录凭据，界面从不回传，留空 = 保持原样。
+	if v := strings.TrimSpace(in.LTXSyncCode); v != "" {
+		patch[settings.KeyJavLTXSyncCode] = v
 	}
 
 	if in.MinIntervalMS != nil {
@@ -806,3 +835,5 @@ func (s *Service) WatermarkDir() string {
 	}
 	return strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavWatermarkDir))
 }
+
+

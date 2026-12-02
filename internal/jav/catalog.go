@@ -1254,9 +1254,143 @@ func (s *Service) assembleDetail(ctx context.Context, m *domain.JavMovie, opt de
 		}
 		shares = local
 	}
+	// 两个 tab 的分工（用户 2026-12-01 定下的规则）：
+	//
+	//   「LTX 链接」 = LTX 资源库收录的链接（整条都是 LTX 版）
+	//               + 评论区里**标了 LTX** 的那些分享
+	//   「磁力链接」 = JAVDB/JAVBUS 的磁链
+	//               + 评论区里**没标 LTX** 的那些分享
+	//
+	// 也就是：评论区分享这一档**按 LTX 判据一分为二**，而不是全丢在这一档。
+	// 判据就是 quality.LTXMarked（与订阅挑选同一个函数），前端不重算。
+	//
+	// 为什么非 LTX 的要挪到磁链 tab：那个 tab 的语义是「这部片能下的资源」，
+	// 而评论区里非 LTX 的分享本来就是普通资源 —— 让它们和 LTX 版混在一起，
+	// 反而看不出「哪条才是 LTX」。
+	var commentLTX, commentPlain []CommentShareView
+	// ltxPending 见 MovieDetail.LTXPending：区分「没有 LTX」与「还没查」。
+	var ltxPending bool
+	for _, sh := range shares {
+		if sh.LTX {
+			commentLTX = append(commentLTX, sh)
+		} else {
+			commentPlain = append(commentPlain, sh)
+		}
+	}
+
+	// LTX 资源库：这一档的**主线**（见 ltx_links.go）。
+	//
+	// ⚠️ 只读缓存，**不在详情请求里现查**（2026-12-01 改）。
+	//
+	// 以前这里直接调 LTXLinks，于是「第一次打开某部片」要多等一次 trawl
+	// 往返。它叠在磁链抓取与评论抓取后面，实测整条详情 23 秒、`?refresh=1` 时
+	// 40 秒 —— 用户看到的就是「打不开 / 特别慢」。
+	//
+	// 但那一步的数据（这部片有哪些 LTX 链接）**与用户点开哪部片无关**，
+	// 完全可以后台慢慢铺，与磁链的 magnetSweepLoop、评论的 reviewSweepLoop
+	// 同一个思路。现在：命中缓存就用，没命中就排进后台队列、本次返回空
+	// （表头数字稍后自增）。打开详情回到毫秒级。
+	if ltxShares := s.LTXLinksCached(m.Number, m.NumberLetter); len(ltxShares) > 0 {
+		commentLTX = append(ltxShares, commentLTX...)
+	} else if fromDB := s.ltxSharesFromDB(ctx, m); len(fromDB) > 0 {
+		// 内存缓存没命中（进程刚重启 / 超过 10 分钟），退到**数据库**。
+		//
+		// 这才是与磁链一致的做法：磁链存 jav_magnets，详情页先读库。
+		// LTX 以前只放内存，重启就没了 —— 表现是「库里明明有，页面上时有时无」。
+		commentLTX = append(fromDB, commentLTX...)
+		// 顺便把内存缓存填上，免得每次打开详情都要查一遍库。
+		s.ltxCachePut(ltxCacheKeyOf([]string{m.Number, m.NumberLetter}),
+			ltxCacheEntry{shares: fromDB})
+	} else if s.ltxEnabled() {
+		// 两处都没有：排进后台队列。**不阻塞**本次请求。
+		s.enqueueLTXFetch(m.Number, m.NumberLetter)
+		// 告诉前端「这是还没查，不是没有」。
+		ltxPending = s.ltxPending(m.Number, m.NumberLetter)
+	}
+
+	// 把非 LTX 的评论分享挪进磁链列表。
+	//
+	// 转成 MagnetView 而不是原样塞：磁链 tab 的卡片读的是 Magnet 形状
+	// （mg.magnet / mg.btih / mg.date …），两种结构在前端不是同一套字段。
+	if len(commentPlain) > 0 {
+		magnets = append(magnets, sharesToMagnetViews(commentPlain)...)
+	}
+
+	// 磁链表里**本身就是 LTX** 的，也挪去「LTX 链接」那一档。
+	//
+	// 判据是 toMagnetView 里填好的 mg.LTX（quality.LTXMarked，与订阅同源）。
+	// 实测撞过：`VDD-211-LTX` 这种磁链站直接给的名字，明明带 LTX 却留在磁链
+	// tab —— 用户看到的就是「磁链 tab 里躺着一堆 LTX 版，而 LTX tab 只有 1 条」。
+	//
+	// 反向也做（下面「只留真 LTX」那段）：LTX 那一档里的每一条都必须有 ltx 标记，
+	// 否则就是两个 tab 的分工出现裂缝。两端都对齐，用户看到的才自洽。
+	if len(magnets) > 0 {
+		kept := magnets[:0]
+		for _, mv := range magnets {
+			if !mv.LTX {
+				kept = append(kept, mv)
+				continue
+			}
+			commentLTX = append(commentLTX, MagnetViewToShare(mv))
+		}
+		magnets = kept
+	}
+	// ⚠️ 必须是**空数组**而不是 nil。
+	//
+	// Go 的 nil 切片序列化成 JSON 的 `null`，而前端读的是
+	// `detail.comment_shares.length` —— 遇到 null 直接抛
+	// 「Cannot read properties of null (reading 'length')」，
+	// 整个抽屉渲染失败。表现就是「有些影片点开是空白/打不开」，
+	// 而且只在没有 LTX 链接的片子上出现（有链接时切片非 nil）。
+	//
+	// 实测踩过：CJOD-553 这类没有 LTX 链接的片子全部打不开。
+	shares = commentLTX
+	if shares == nil {
+		shares = []CommentShareView{}
+	}
+	// 反向校验：这一档里**每一条都必须算 LTX**。
+	//
+	// 实测撞过：页面上「LTX 链接」tab 里混进了两条纯磁链（名字就是一串
+	// `magnet:?xt=urn:btih:…`、没有任何 LTX 痕迹）。用户的期待是
+	// 「这个 tab 里全是 LTX」。
+	//
+	// 判据分两档，与来源有关（见 CommentShareView.FromLTXLib 的注释）：
+	//   - **来自 LTX 资源库** → 直接放行。那一站收录的全是 LTX 版，
+	//     文件名常常不带 `_LTX_`，再用名字复核会把它误删；
+	//   - 来自评论 / 磁链表 → 用 quality.LTXMarked 复核一遍
+	//     （早期缓存里可能存着判据更宽松时算出的值）。
+	//
+	// 放在出口统一过滤，而不是分散在三个来源各自判：那样任何一处漏判都会
+	// 让 tab 里再长出非 LTX 的项。这里是一道总闸。
+	if len(shares) > 0 {
+		kept := make([]CommentShareView, 0, len(shares))
+		for _, sh := range shares {
+			if sh.FromLTXLib || (sh.LTX && quality.LTXMarked(sh.URI, sh.Name, sh.Comment, true)) {
+				kept = append(kept, sh)
+			}
+		}
+		shares = kept
+	}
+
 	commentsCount := 0
 	if _, total, err := s.reviews.ListByMovie(ctx, m.ID, 1, 0); err == nil {
 		commentsCount = total
+	}
+
+	// 三个数组字段一律兜成空数组。
+	//
+	// 前端到处都是 `arr.length` / `v-for`，Go 的 nil 切片会变成 JSON `null`，
+	// 第一个读 `.length` 的组件就炸、整个抽屉渲染失败。
+	// 在出口统一兜一次，比在每个前端组件里判 null 可靠得多 ——
+	// 新增字段的人也不会再去踩。（实测：comment_shares 曾经这样炸过 CJOD-553。）
+	if magnets == nil {
+		magnets = []MagnetView{}
+	}
+	if shares == nil {
+		shares = []CommentShareView{}
+	}
+	if actorViews == nil {
+		actorViews = []ActorView{}
 	}
 
 	return &MovieDetail{
@@ -1274,6 +1408,7 @@ func (s *Service) assembleDetail(ctx context.Context, m *domain.JavMovie, opt de
 		Actors:          actorViews,
 		Magnets:         magnets,
 		CommentShares:   shares,
+		LTXPending:      ltxPending,
 		CommentsCount:   commentsCount,
 		HasCNSub:        m.HasCNSub,
 		CanPlay:         m.CanPlay,
@@ -1950,3 +2085,4 @@ func (s *Service) SetSidecarSyncSink(fn SidecarSyncSink) {
 	defer s.mu.Unlock()
 	s.sidecarSyncSink = fn
 }
+

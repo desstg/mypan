@@ -1,0 +1,48 @@
+# trawl —— 过盾服务（Cloudflare 盾 / Turnstile 人机验证 / 年龄确认墙）
+#
+# 供两处使用：
+#   1. 海报墙 → 设置 → 刮削设置 → 「trawl 地址」（freejavbt 这类站要过盾）
+#   2. 番号设置 → LTX 资源库 → 「trawl 地址」（LTX 站要过 Cloudflare + Turnstile）
+#
+# 为什么用它而不是 FlareSolverr：
+#   - FlareSolverr 过不了 Turnstile（要人手动点），trawl 能自动过；
+#   - FlareSolverr 的 request.post 不转发自定义 headers（Origin 丢失），
+#     trawl 的 /sessions/:id/eval 直接在真实页面里跑 JS，没有这个问题。
+#
+# 部署：
+#   cd /volume1/docker/trawl && docker compose up -d
+#
+# 端口 8191 与 FlareSolverr 相同，所以两个不能同时起（本机已移除 FlareSolverr）。
+
+services:
+  trawl:
+    image: ghcr.io/germondai/trawl:1.12.0
+    container_name: trawl
+    restart: unless-stopped
+    ports:
+      - "8191:8191"
+    # 浏览器需要较大的 /dev/shm，否则 Chromium 系内核会随机崩。
+    shm_size: 1gb
+    environment:
+      LOG_LEVEL: info
+      # 单进程内存缓存。数据量小（只有几个域名的 clearance），不必上 Redis。
+      SESSION_CACHE_DRIVER: memory
+      # J4125 + 4GB 内存，只给一个浏览器池。多个请求会排队，但不会挤爆内存。
+      BROWSER_POOL_SIZE: "1"
+      BROWSER_SESSION_MAX_ENTRIES: "4"
+      METRICS_DASHBOARD_ENABLED: "true"
+      # —— 出网代理 ——
+      #
+      # ⚠️ 这是必需的，不是可选项：
+      #   · 直连时 Cloudflare 会把本机判成机房 IP（实测 datacenter-ip-blocked，
+      #     拿到 cf_clearance 但跳转永远不完成）；
+      #   · freejavbt 这类境外站直连也不通。
+      #
+      # 本机这份代理与 LitePan 里配的「全局代理」是同一个（设置 → 网络）。
+      # 换代理时这两处要一起改。
+      PROXY_URL: ${TRAWL_PROXY_URL:-http://192.168.31.9:7893}
+      # 内网地址不走代理：容器要连 NAS 本机上的服务时才不会绕一圈。
+      NO_PROXY: localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    volumes:
+      # 指标面板的历史数据。容器重建不丢。
+      - ./data:/data

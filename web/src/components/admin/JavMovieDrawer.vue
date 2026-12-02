@@ -136,7 +136,7 @@ const TABS = computed(() => [
   },
   {
     key: TAB_COMMENTS,
-    label: "评论区分享",
+    label: "LTX 链接",
     // 同磁链那一档：还没拉到时不给数字（显示 0 会让人以为没人分享过）。
     count: sharesLoaded.value ? detail.value?.comment_shares.length ?? 0 : undefined,
   },
@@ -192,7 +192,20 @@ async function ensureShares() {
   if (reviews.value.length > 0 && detail.value) {
     try {
       const res = await fetchJavReviews(props.movieId, reviewPage.value);
-      if (detail.value && detail.value.id === props.movieId && res.shares) {
+      // ⚠️ **只在详情那份为空时才用 reviews 的 shares 兜底**。
+      //
+      // 2026-12-02 踩过：原先无条件覆盖，于是详情里那批「LTX 资源库」的链接
+      // 被冲掉 —— reviews 接口只返回**评论区**的分享，不含库来源。
+      // 表现就是用户说的「刚打开有 LTX 库的，几秒后就没了」，而且剩下的
+      // 还混着评论区里那些没标 LTX 的普通链接。
+      //
+      // 详情接口那份才是完整的（库 + 评论按 LTX 判据分流过），优先级最高。
+      if (
+        detail.value &&
+        detail.value.id === props.movieId &&
+        res.shares &&
+        detail.value.comment_shares.length === 0
+      ) {
         detail.value.comment_shares = res.shares;
       }
       sharesLoaded.value = true;
@@ -463,7 +476,11 @@ async function load(refresh = false, local = true) {
       // 之后**才跑的）。于是本地明明已经有链接，用户点进去却只看到转圈，还得再点
       // 一次「评论」tab 才显示出来（loadReviews 顺手把它置真了）。
       // 本地没评论时保持 false 是对的：那说明确实还没抓过，得去要一次。
-      if (detail.value.comments_count > 0) {
+      //
+      // ⚠️ 但**有 LTX 库链接**时也算已加载：那一档的内容不只来自评论，
+      // 库来源与 comments_count 无关。只看评论数会让「有库链接、没评论」的
+      // 片子一直显示「正在获取 LTX 链接…」（2026-12-02 修）。
+      if (detail.value.comments_count > 0 || detail.value.comment_shares.length > 0) {
         sharesLoaded.value = true;
       }
     }
@@ -624,7 +641,8 @@ function onRefreshFinished(next: JavMovieDetail) {
     }
   }
   if (next.magnets.length) magnetsLoaded.value = true;
-  if (next.comments_count > 0) sharesLoaded.value = true;
+  // 同 load() 里那条：LTX 库链接与评论数无关，有内容就算已加载。
+  if (next.comments_count > 0 || next.comment_shares.length > 0) sharesLoaded.value = true;
   // 正在看的那两档：内容换过了，重新拉一次（不在看就不管，切过去时会自己拉）。
   if (tab.value === TAB_REVIEWS && reviews.value.length > 0) void loadReviews(1);
   else if (tab.value === TAB_COMMENTS) void ensureShares();
@@ -690,9 +708,18 @@ async function loadReviews(page = 1) {
     reviews.value = res.items ?? [];
     reviewTotal.value = res.total ?? 0;
     reviewPage.value = page;
-    // **这一跳顺带把「评论区分享」也补上**：分享就是从评论正文里提链接出来的，
-    // 同一个接口已经算好了。详情首屏瘦身之后，那一档没别的地方拿分享。
-    if (detail.value && detail.value.id === props.movieId && res.shares) {
+    // **这一跳顺带把「LTX 链接」那一档补上**，但**只在详情那份为空时**。
+    //
+    // reviews 接口的 shares 只有**评论区**的分享，不含「LTX 资源库」的来源
+    // （那一条在详情接口里按 LTX 判据分流过）。无条件覆盖会把库链接冲掉，
+    // 剩下的还混着评论区里没标 LTX 的普通链接 —— 用户看到的就是
+    // 「刚打开有 LTX 库的，几秒后没了，还多了几条没标签的」。
+    if (
+      detail.value &&
+      detail.value.id === props.movieId &&
+      res.shares &&
+      detail.value.comment_shares.length === 0
+    ) {
       detail.value.comment_shares = res.shares;
       sharesLoaded.value = true;
     }
@@ -1244,6 +1271,10 @@ onUnmounted(() => {
               </span>
               <span v-if="mg.uncensored" class="jav-badge jav-badge--break">破解</span>
               <span v-if="mg.subtitle" class="jav-badge jav-badge--on">字幕</span>
+              <!-- LTX 角标。正常情况下这些会被分流去「LTX 链接」那一档，
+                   但保留角标仍有意义：切换 tab 时用户能确认「刚才那颗是 LTX」，
+                   而且万一分流有遗漏，这里也能一眼看出来。 -->
+              <span v-if="mg.ltx" class="jav-badge jav-badge--ltx" title="LTX 版本">LTX</span>
               <span v-if="mg.edited" class="jav-badge">精剪</span>
               <span v-if="mg.source_label" class="jav-badge">{{ mg.source_label }}</span>
               <span v-if="mg.codec_label" class="jav-badge">{{ mg.codec_label }}</span>
@@ -1276,16 +1307,22 @@ onUnmounted(() => {
           <!-- 三态：拉到之前不能显示"暂无"——那会让人以为这片没人贴过链接，
                而其实只是还没去抓（评论抓取有 45 秒预算，是后台在跑）。 -->
           <div v-if="!sharesLoaded" class="jd-empty-hint">
-            <i class="fas fa-spinner fa-spin" /> 正在获取评论区的分享…（需要先抓一遍评论）
+            <i class="fas fa-spinner fa-spin" /> 正在获取 LTX 链接…
+          </div>
+          <!-- 第四态：后端说还在后台排队。
+               详情页只读缓存、不现查（现查要等 trawl 一秒多，首屏会很慢），
+               所以「空」有两种含义。不区分的话用户会以为这部片确实没有 LTX 版，
+               而它其实后台正在查、一会儿就有了。 -->
+          <div v-else-if="detail.ltx_pending && !detail.comment_shares.length" class="jd-empty-hint">
+            <i class="fas fa-spinner fa-spin" /> 后台正在查询 LTX 链接…稍后重开即有
           </div>
           <div v-else-if="!detail.comment_shares.length" class="jd-empty-hint">
-            评论区暂无用户分享的磁链 / ED2K 链接。
+            这部影片还没有 LTX 链接。
           </div>
           <template v-else>
             <p class="jd-empty-hint" style="margin-bottom: 10px">
-              以下为评论区用户分享的磁链 / ED2K 链接，附分享者与原评论。
-              <br />
-              这些链接是否参与**自动推送**，由订阅上的「评论区链接」开关决定。
+              <i class="fas fa-database" /> LTX 资源库收录的链接，以及
+              <i class="fas fa-user" /> 评论区里的 LTX 分享。
             </p>
             <div
               v-for="sh in detail.comment_shares"
@@ -1298,7 +1335,16 @@ onUnmounted(() => {
                 <span class="jav-magnet__date">{{ sh.date }}</span>
               </div>
               <div class="jav-magnet__name">{{ sh.name }}</div>
-              <div class="jav-share">
+              <!-- 来源那一行。
+                   LTX 库来的走右边那支：库里的链接是**站方收录**的，没有「谁贴的」，
+                   给个「LTX 资源库」比一个「匿名」有用得多 —— 用户要能分辨
+                   「站方收录的」与「某个用户贴的」，可信度和新鲜度不是一回事。
+                   评论来的走左边那支：分享者名字可点，看他还分享过什么。 -->
+              <div v-if="sh.from_ltx_lib" class="jav-share jav-share--lib">
+                <i class="fas fa-database" />
+                <span class="jav-share__who">LTX 资源库</span>
+              </div>
+              <div v-else-if="sh.sharer || sh.comment" class="jav-share">
                 <i class="fas fa-user" />
                 <!-- 点名字看这个人分享过的影片。用 <button> 而不是带 @click 的
                      span：键盘 Tab 能走到、回车能触发。匿名（没有 sharer_id）
@@ -1323,9 +1369,8 @@ onUnmounted(() => {
                   {{ sh.resolution_badge }}
                 </span>
                 <span v-if="sh.uncensored" class="jav-badge jav-badge--break">破解</span>
-                <!-- LTX 修复版。与「破解」并排，因为分享者标的正是「破解 + LTX 模型修复」
-                     这件事；判据由服务端给（与订阅挑选同一个函数），前端不重算。 -->
-                <span v-if="sh.ltx" class="jav-badge jav-badge--ltx" title="LTX 修复版">LTX</span>
+                <!-- LTX 角标。判据由服务端给（与订阅挑选同一个函数），前端不重算。 -->
+                <span v-if="sh.ltx" class="jav-badge jav-badge--ltx" title="LTX 版本">LTX</span>
                 <span v-if="sh.subtitle" class="jav-badge jav-badge--on">字幕</span>
 
                 <div class="jav-magnet__actions">
@@ -1435,4 +1480,5 @@ onUnmounted(() => {
 
   </AdminSettingsDrawer>
 </template>
+
 

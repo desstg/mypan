@@ -133,7 +133,11 @@ func (s *Service) PushMagnetManually(ctx context.Context, movieID, linkURI, link
 	}
 	// 认不出的来源**归一成空串**而不是报错：它是个标注，不是推送能不能做的前提 ——
 	// 为一个前端拼错的字符串把整次推送拦下来，代价与收益不相称。
-	if source != domain.JavSourceComment {
+	//
+	// 认两种：评论区分享（comment）与 LTX 资源库（ltx）。前端「LTX 链接」那一档
+	// 推送时传的是 ltx —— 不认它的话，从那一档手动推出去的资源在记录页会
+	// 显示成「磁链表抓的」，与用户看到的来源不符。
+	if source != domain.JavSourceComment && source != domain.JavSourceLTX {
 		source = ""
 	}
 	// 链接种类在**建 attempt 与推送记录之前**就校验掉。

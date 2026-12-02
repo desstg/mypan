@@ -776,17 +776,17 @@ const modeValue = computed({
 /**
  * 「LTX 优先 / 仅 LTX」那一对胶囊可不可用。
  *
- * 前提两条，与后端 `quality.normalizeLTXMode` 逐条对应：
- *   1. 勾了「破解」质量 —— LTX 是破解的旁支，勾了破解才谈得上挑哪一种；
- *   2. 开了「评论区链接」—— LTX 标记只可能来自分享（链接自带文件名或评论正文），
- *      不开评论区就无源。
+ * 前提只有一条（2026-12-01 改），与后端 `quality.normalizeLTXMode` 逐条对应：
+ *   - 勾了「破解」质量 —— LTX 是破解的旁支，勾了破解才谈得上挑哪一种。
+ *
+ * ⚠️ **不再要求「评论区链接」开关**：LTX 已经独立成「LTX 链接」那一档
+ * （数据来自 LTX 资源库），与评论那条路无关。继续要求那个开关，
+ * 就会出现「勾了破解、两颗胶囊还是灰的」这种无从下手的界面。
  *
  * 两处各写一份是有意的：前端管**能不能点**，后端管**存不存得住**。
  * 后端那条还会把不满足前提的值归一成空串，所以老前端 / 脚本提交也不会存进脏值。
  */
-const ltxAvailable = computed(
-  () => form.include_comment_links && form.qualities.includes("uncensored"),
-);
+const ltxAvailable = computed(() => form.qualities.includes("uncensored"));
 
 /**
  * 前提没了就把值清掉。
@@ -1782,7 +1782,7 @@ onMounted(() => {
               <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap">
                 <label style="display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px">
                   <input v-model="form.include_comment_links" type="checkbox" />
-                  把影片评论区里分享的链接也纳入候选
+                  把评论区分享的链接也纳入候选
                 </label>
                 <!-- LTX 策略：与上面那个复选框**同一行**（它说的正是「评论区链接里怎么挑」），
                      但只在前提满足时可点。灰掉而不是藏掉 —— 藏掉的话用户不知道有这两个选项，
@@ -1794,7 +1794,7 @@ onMounted(() => {
                   class="jav-sort-chip"
                   :class="{ 'jav-sort-chip--active': form.ltx_mode === m.value }"
                   :disabled="!ltxAvailable"
-                  :title="ltxAvailable ? '' : '需要勾上「破解」质量并开启评论区链接'"
+                  :title="ltxAvailable ? '' : '需要先勾上「破解」质量'"
                   @click="toggleLTXMode(m.value)"
                 >
                   {{ m.label }}
@@ -1802,20 +1802,11 @@ onMounted(() => {
               </div>
             </div>
             <div class="jav-hint">
-              只对**本地已经抓过评论**的影片生效（在详情页打开过「评论区分享」，或后台铺评论扫到过它）。
-              打开这个开关**不会**去上游多抓任何东西。
-            </div>
-            <div class="jav-hint">
-              评论里的链接通常没有分辨率角标、文件数和体积，这些**缺的项跳过不判**（不会因此被拒），
-              其余条件照常 —— 所以它会让这条订阅收进来的资源变多。
+              评论区链接只对已抓过评论的影片生效，打开它不会去上游多抓。缺角标/体积的项跳过不判。
             </div>
             <div v-if="ltxAvailable" class="jav-hint">
-              LTX 是分享者标的修复版标记：链接自带的文件名（<code>xxx_LTX.mp4</code>），
-              或者评论正文里写了「LTX 模型」都算 —— 实测大量分享者只在正文里标。
-              两项只能选一个。
-              <b>LTX 优先</b>：有 LTX 就挑它，没有就按原来的规则挑；
-              <b>仅 LTX</b>：只推 LTX，没有就一直等着 —— 这不算失败，也不会发失败通知。
-              两项都不选 = 按原来的规则挑，不特别照顾 LTX。
+              <b>LTX 优先</b>：有 LTX 就挑它，没有按原规则挑。<b>仅 LTX</b>：只推 LTX，没有就等。
+              两者都不选＝不特别照顾。
             </div>
 
             <div class="jav-field">
@@ -1909,7 +1900,7 @@ onMounted(() => {
                   <span v-if="c.uncensored" class="jav-badge jav-badge--break">破解</span>
                   <!-- LTX 角标：与「破解」挨着，因为「为什么这颗被挑中」往往就这两个词。
                        但**颜色要分开**（琥珀 vs 红）：两颗常常同时出现，同色并排会看成一条。 -->
-                  <span v-if="c.ltx" class="jav-badge jav-badge--ltx" title="LTX 修复版">LTX</span>
+                  <span v-if="c.ltx" class="jav-badge jav-badge--ltx" title="LTX 版本">LTX</span>
                   <span v-if="c.subtitle" class="jav-badge jav-badge--on">字幕</span>
                   <span v-if="c.push_ok" class="jav-badge jav-badge--on">合格</span>
                   <span v-if="c.predownload" class="jav-badge">待确认</span>
@@ -2219,3 +2210,5 @@ onMounted(() => {
   line-height: 1.55;
 }
 </style>
+
+

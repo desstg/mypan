@@ -70,6 +70,16 @@ export function testJavNodes() {
   return http.post<{ results: JavConnectionResult[] }>(`${BASE}/config/nodes/test`, {});
 }
 
+/**
+ * 探活 LTX 资源库。
+ *
+ * 与 testJavConnection 分开：它走 FlareSolverr + 自建加密协议，
+ * 失败原因是另一套（没配 FlareSolverr / 人机验证过期 / 协议变了）。
+ */
+export function testJavLTX() {
+  return http.post<{ ok: boolean; message: string; total: number }>(`${BASE}/config/test-ltx`, {});
+}
+
 // ————————————————————— 榜单 / 搜索 / 影库 —————————————————————
 
 export function fetchJavRanking(

@@ -9,8 +9,10 @@
 # 构建产物
 /litepan
 /dist/
+/bin/
 *.out
 *.test
+*.exe~
 
 # 编辑器/系统
 .DS_Store

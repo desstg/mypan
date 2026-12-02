@@ -75,7 +75,13 @@ type MagnetView struct {
 	Uncensored      bool   `json:"uncensored"`
 	Subtitle        bool   `json:"subtitle"`
 	Edited          bool   `json:"edited"`
-	SourceLabel     string `json:"source_label"`
+	// LTX 表示这颗是 LTX 版。
+	//
+	// 详情页据此把磁链 tab 里的 LTX 项**挪去「LTX 链接」那一档**（2026-12-01
+	// 用户要求）：两个 tab 摆的是同一种东西，「是不是 LTX」不该取决于它从
+	// 哪个站抓来。判据与订阅挑选同源（quality.LTXMarked），前端不重算。
+	LTX         bool   `json:"ltx"`
+	SourceLabel string `json:"source_label"`
 	CodecLabel      string `json:"codec_label"`
 	TrackerCount    int    `json:"tracker_count"`
 	// Pushed 说的是**这一颗**已经推送到网盘并下载完成。
@@ -154,8 +160,15 @@ type MovieDetail struct {
 
 	Magnets []MagnetView `json:"magnets"`
 
-	// CommentShares 是评论区里用户贴出的链接（磁链 / ed2k），带分享者。
+	// CommentShares 是「LTX 链接」那一档的内容：LTX 资源库的链接 + 评论区里
+	// 标了 LTX 的分享。
 	CommentShares []CommentShareView `json:"comment_shares"`
+	// LTXPending 表示这部片的 LTX 链接**还在后台排队**，当前这份是空的但会自己长出来。
+	//
+	// 详情页打开时只读缓存、不现查（见 catalog.go），所以「空」有两种含义：
+	// 真的没有、以及还没查。前端据此显示「正在获取…」而不是「没有」——
+	// 不区分的话用户会以为这部片确实没有 LTX 版，而它其实一秒后就有了。
+	LTXPending bool `json:"ltx_pending"`
 	// 关联清单**不在**这里 —— 那一档是点开才去上游拉的，走自己的端点
 	// （Service.RelatedLists / GET /movies/{id}/related-lists）。
 	// CommentsCount 是**本地存着的**评论条数 —— 表头上那个「评论 N」用它。
@@ -256,7 +269,14 @@ func toMagnetView(m *domain.JavMagnet, push MagnetPushState) MagnetView {
 		Uncensored:      tags.Uncensored,
 		Subtitle:        tags.Subtitle,
 		Edited:          tags.Edited,
-		SourceLabel:     quality.SourceLabel(tags.Source),
+		// LTX 判据与订阅挑选同源（quality.LTXMarked，链接名 / 展示名 / 评论正文）。
+		// 磁链表来的没有正文，所以传空串 —— 那颗的 LTX 标记只可能来自文件名
+		// （`xxx_LTX.mp4`），而磁链站给的名字本来就带它。
+		//
+		// 详情页据此把带 LTX 的**从磁链 tab 挪去「LTX 链接」**：
+		// 「是不是 LTX」不该取决于它从哪个站抓来（2026-12-01 用户要求）。
+		LTX:         quality.LTXMarked(m.Magnet, m.Name, m.CommentText, false),
+		SourceLabel: quality.SourceLabel(tags.Source),
 		CodecLabel:      quality.CodecLabel(tags.Codec),
 		TrackerCount:    quality.TrackerCount(m.Magnet),
 		Pushed:          push.Pushed,

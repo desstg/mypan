@@ -45,8 +45,15 @@ export interface JavMovieDetail extends JavMovieCard {
   preview_images: string[];
   actors: JavActor[];
   magnets: JavMagnet[];
-  /** 评论区里用户贴出来的链接（磁链 / ed2k），带分享者。 */
+  /** 「LTX 链接」那一档：LTX 资源库的链接 + 评论区里标了 LTX 的分享。 */
   comment_shares: JavCommentShare[];
+  /**
+   * 这部片的 LTX 链接**还在后台查询**，当前列表为空但会自己长出来。
+   *
+   * 详情页打开时只读缓存、不现查（那样要等 trawl 一秒多，叠在首屏上很慢），
+   * 所以「空」有两种含义：真的没有、以及还没查。前端据此显示「正在获取…」。
+   */
+  ltx_pending: boolean;
   /** 含这部影片的清单。 */
   related_lists: JavRelatedList[];
   /**
@@ -105,6 +112,16 @@ export interface JavCommentShare {
    * 用的是同一个函数，所以「界面上标着 LTX」与「订阅会挑它」永远一致。
    */
   ltx: boolean;
+  /**
+   * 这一条来自 **LTX 资源库**（而不是评论区 / 磁链表）。
+   *
+   * 界面上据此挂一颗「LTX 库」来源角标 —— 用户要能分辨「站方收录的」
+   * 与「某个用户贴的」，这两者的可信度和新鲜度不是一回事。
+   *
+   * 它也是 LTX 判定走哪一档的依据：库来源**一律算 LTX**
+   * （整站都是修复版，文件名未必带 `_LTX_`），评论 / 磁链表才靠文件名判。
+   */
+  from_ltx_lib?: boolean;
 }
 
 /**
@@ -172,6 +189,13 @@ export interface JavMagnet {
   uncensored: boolean;
   subtitle: boolean;
   edited: boolean;
+  /**
+   * 这颗是 LTX 版。判据与订阅挑选同源（quality.LTXMarked，看文件名/展示名）。
+   *
+   * 详情页据此把**带 LTX 标记的**从「磁力链接」挪去「LTX 链接」那一档 ——
+   * 是不是 LTX 不该取决于它从哪个站抓来（2026-12-01 用户要求）。
+   */
+  ltx: boolean;
   source_label: string;
   codec_label: string;
   tracker_count: number;
@@ -603,6 +627,19 @@ export interface JavConfig {
    * 空串表示用内置默认（镜像域名 javdb580.com）。
    */
   site_base: string;
+  /**
+   * LTX 资源库（详情页「LTX 链接」那一档的数据源）。
+   *
+   * 它没有账号密码，认身份用的是「同步码」；取数据要过 Cloudflare +
+   * Turnstile 人机验证，所以必须有 trawl。
+   */
+  ltx_base: string;
+  /** 同步码配没配过。**同步码本身从不回传**，所以只有这个布尔。 */
+  ltx_has_sync_code: boolean;
+  /** trawl 服务地址（过 Cloudflare + Turnstile 用）。空 = 这一档不可用。 */
+  ltx_trawl_url: string;
+  /** trawl 配没配 —— 没配时这一档整体不可用。 */
+  ltx_ready: boolean;
   use_proxy: boolean;
   /** 用户自己配了代理并且开着（仅供开关回显）。 */
   proxy_ready: boolean;
@@ -814,9 +851,11 @@ export const JAV_SUBFOLDER_MODES = [
 /**
  * LTX 策略的两颗胶囊。**二选一**，且都可以不选（= 不启用）。
  *
- * 只有同时满足「勾了破解质量」+「开了评论区链接」才可用 —— 那两条判据在
- * `JavSubscribePanel.vue` 的 `ltxAvailable` 里，后端同一个判据在
- * `quality.normalizeLTXMode`。
+ * 唯一前提是「勾了破解质量」—— 那两条判据在 `JavSubscribePanel.vue` 的
+ * `ltxAvailable` 里，后端同一个判据在 `quality.normalizeLTXMode`。
+ *
+ * ⚠️ 2026-12-01 起**不再要求「评论区链接」开关**：LTX 已独立成「LTX 链接」
+ * 那一档，候选来自 LTX 资源库，与评论那条路无关。
  */
 export const JAV_LTX_MODES = [
   { value: "prefer", label: "LTX 优先" },
@@ -869,3 +908,4 @@ export function javStatusLabel(status: string): string {
       return status;
   }
 }
+

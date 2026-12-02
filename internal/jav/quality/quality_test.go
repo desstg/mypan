@@ -998,16 +998,17 @@ func TestValidateLTXMode(t *testing.T) {
 		t.Error("非法的 LTX 策略应当报错")
 	}
 
-	// 没开评论区链接 → 归空，不报错。
+	// 没开评论区链接 → **仍然保留**（2026-12-01 改：LTX 已独立成「LTX 链接」
+	// 那一档，候选来自 LTX 资源库，不再依赖评论区开关）。
 	in = base()
 	in.LTXMode = "only"
 	in.IncludeCommentLinks = false
 	got, err := ValidateSubscriptionPayload(in, true)
 	if err != nil {
-		t.Fatalf("前提不成立时不该报错: %v", err)
+		t.Fatalf("不该报错: %v", err)
 	}
-	if got.LTXMode != "" {
-		t.Errorf("没开评论区链接时 LTXMode 应当归空，got %q", got.LTXMode)
+	if got.LTXMode != "only" {
+		t.Errorf("没开评论区链接时 LTXMode 仍应保留，got %q", got.LTXMode)
 	}
 
 	// 质量里没有破解 → 归空，不报错。

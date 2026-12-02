@@ -91,6 +91,18 @@ func (h *Handler) testJavConnection(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, h.jav.TestConnection(r.Context()))
 }
 
+// testJavLTX 探活 LTX 资源库：握手一次 + 取一页目录。
+//
+// 与 JAVDB 那个测试**分开一个端点**：它走的是 FlareSolverr + 自建加密协议，
+// 失败原因完全不同（没配 FlareSolverr / 人机验证过期 / 协议变了），
+// 合并成一句「连接失败」会让人不知道该改哪。
+func (h *Handler) testJavLTX(w http.ResponseWriter, r *http.Request) {
+	if !h.javReady(w) {
+		return
+	}
+	writeOK(w, h.jav.TestLTX(r.Context()))
+}
+
 // testJavNodes 依次探活各 API 节点，返回延迟。
 func (h *Handler) testJavNodes(w http.ResponseWriter, r *http.Request) {
 	if !h.javReady(w) {

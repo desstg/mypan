@@ -1342,11 +1342,32 @@
   font-size: 11.5px;
 }
 
+/* 链接文件名：**最多两行，超出省略**。
+ *
+ * 以前是 `word-break: break-all` + 不限高：一条名字里塞了整段日文标题的磁链
+ * （实测有 200+ 字符的）会把卡片撑到屏幕外，还把下面的「破解 / LTX」角标
+ * 和复制按钮挤得没影 —— 同一屏里两张卡片高度差三四倍，看着极不整齐。
+ *
+ * 现在：
+ *   - `-webkit-line-clamp: 2` 截成两行（最长也就两行，卡片高度可预期）；
+ *   - `overflow-wrap: anywhere`（而不是 break-all）让长英文串在需要时才断，
+ *     正常的日文/中文仍按词断行，不会出现「每个字都另起一行」那种碎；
+ *   - `word-break: normal` 显式覆盖 break-all —— 否则 anywhere 的效果会被它吃掉；
+ *   - 全文在 title 里，鼠标停一下就能看全（模板那边已经绑了）。
+ *
+ * 高度用 `min-height` 而不是固定值：单行名字的卡片仍然是单行高，
+ * 不会为了对齐硬撑两行的空白。 */
 .jav-magnet__name {
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--text);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
   margin-bottom: 8px;
 }
 
@@ -1377,15 +1398,16 @@
   color: var(--danger);
 }
 
-/* LTX 修复版胶囊。用琥珀（--warning）而不是复用「破解」的红：一条分享常常两颗
- * 一起出现（破解 + LTX 模型修复），同色并排会看成一条；而它又比「字幕」这类附属
- * 标记**重要** —— 直接关系到订阅挑不挑这一颗。
+/* LTX 版本胶囊。
  *
- * 与 .jav-badge--res 同一套写法（color-mix + 语义变量），这样三套主题（浅/暗/brutal）
- * 都自带对应色值，不用为暗色单写一条提亮的覆盖规则。 */
+ * 用中性灰（--text-muted + 淡底）而不是琥珀：
+ * 琥珀是「警告」的语义色，而这个胶囊只是**版本标记**（与「字幕」「破解」
+ * 同级），不是需要用户注意的异常。评论区那行来源文字也是这个灰 ——
+ * 同一张卡片里两种灰看起来才是一套。 */
 .jav-badge--ltx {
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
-  color: var(--warning);
+  background: color-mix(in srgb, var(--text-muted) 18%, transparent);
+  color: var(--text-muted);
+  font-weight: 600;
 }
 
 /* 清晰度胶囊：高清挂 HD、超清挂 UHD，**两者只会出现一颗**（超清优先，
@@ -1419,9 +1441,18 @@
 
 /* 链接的种类（磁链 / ED2K）。只在「评论区分享」档用 —— 磁链 tab 里全是磁链，
    标出来是废话。比体积淡一档，不跟它抢位置。 */
+/* 类型标签（ED2K / 磁链）：做成小胶囊，与左边的体积标签**同款尺寸**。
+ *
+ * 以前是纯文字，于是「7.1 GB」（有底色）和「ED2K」（没底色）并排时
+ * 基线、高度、视觉重量全不一样，看着左重右轻。同一行里的元信息
+ * 应该长得一样 —— 那两个都是「这颗资源是什么」的属性。 */
 .jav-magnet__kind {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--surface-sunken);
   color: var(--text-muted);
   font-size: 11.5px;
+  font-weight: 600;
 }
 
 /* 「评论区分享」里的分享者 + 原评论那一行。
@@ -1473,6 +1504,22 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 「LTX 资源库」那一行。
+ *
+ * 与评论分享那一行的**图标不同**（数据库 vs 人头像）、**文字不同**
+ * （「LTX 资源库」vs 用户名），这就够区分了。
+ *
+ * 颜色用与评论区同一套灰（--text-muted，见 .jav-share 的默认色），
+ * 不额外上色：这一行只是「来源说明」，不是状态角标 —— 琥珀色会让它
+ * 看起来像警告或高亮，反而比旁边那行更抢眼。 */
+.jav-share--lib {
+  color: var(--text-muted);
+}
+.jav-share--lib .jav-share__who {
+  color: var(--text-muted);
+  font-weight: 600;
 }
 
 /* 关联清单：做成和**演员卡**一样的药丸（一个圆形图标 + 名称），整颗可点。
