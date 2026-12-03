@@ -73,11 +73,17 @@ export function testJavNodes() {
 /**
  * 探活 LTX 资源库。
  *
- * 与 testJavConnection 分开：它走 FlareSolverr + 自建加密协议，
- * 失败原因是另一套（没配 FlareSolverr / 人机验证过期 / 协议变了）。
+ * 与 testJavConnection 分开：它走 trawl + 自建加密协议，
+ * 失败原因是另一套（没配 trawl / 人机验证过期 / 协议变了）。
+ *
+ * `trawlUrl` 传表单里的**草稿值**，服务端用它建临时客户端测试，不写库 ——
+ * 这样「填完地址直接点测试」测的就是刚填的那个，而不是库里那份空的。
  */
-export function testJavLTX() {
-  return http.post<{ ok: boolean; message: string; total: number }>(`${BASE}/config/test-ltx`, {});
+export function testJavLTX(trawlUrl?: string) {
+  return http.post<{ ok: boolean; message: string; total: number }>(
+    `${BASE}/config/test-ltx`,
+    trawlUrl ? { trawl_url: trawlUrl } : {},
+  );
 }
 
 // ————————————————————— 榜单 / 搜索 / 影库 —————————————————————

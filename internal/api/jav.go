@@ -93,14 +93,35 @@ func (h *Handler) testJavConnection(w http.ResponseWriter, r *http.Request) {
 
 // testJavLTX 探活 LTX 资源库：握手一次 + 取一页目录。
 //
-// 与 JAVDB 那个测试**分开一个端点**：它走的是 FlareSolverr + 自建加密协议，
-// 失败原因完全不同（没配 FlareSolverr / 人机验证过期 / 协议变了），
+// 与 JAVDB 那个测试**分开一个端点**：它走的是 trawl + 自建加密协议，
+// 失败原因完全不同（没配 trawl / 人机验证过期 / 协议变了），
 // 合并成一句「连接失败」会让人不知道该改哪。
+//
+// **可以带草稿值**（与 settings.testProxySettings 同一套取舍）：
+//
+//	POST /api/jav/config/test-ltx {"trawl_url": "http://192.168.31.4:8191"}
+//
+// 入参只是**覆盖值**，不写任何设置 —— 用来「测通了再保存」。
+// 不带请求体时就用库里已存的值。
+//
+// ⚠️ 这是必须的：用户在设置页填完地址、还没点「保存」就去点「测试连接」，
+// 原先测的是库里那份**空地址**，于是永远回「未配置 trawl」——
+// 而界面上明明填着地址，看起来就像「填了也连不上」。
 func (h *Handler) testJavLTX(w http.ResponseWriter, r *http.Request) {
 	if !h.javReady(w) {
 		return
 	}
-	writeOK(w, h.jav.TestLTX(r.Context()))
+	var in struct {
+		TrawlURL string `json:"trawl_url"`
+	}
+	// 请求体可以为空（那就用库里的值），所以解析失败不当错误。
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &in); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	writeOK(w, h.jav.TestLTX(r.Context(), in.TrawlURL))
 }
 
 // testJavNodes 依次探活各 API 节点，返回延迟。

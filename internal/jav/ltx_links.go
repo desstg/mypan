@@ -300,20 +300,40 @@ type LTXTestResult struct {
 
 // TestLTX 探活：过盾 + 握手 + 取一页目录。
 //
+// trawlOverride 非空时**用它建一个临时客户端**，不读也不写库里的设置 ——
+// 给「测通了再保存」用（见 api.testJavLTX 的注释）。空串则用库里存的那份。
+//
 // 错误信息各自指向不同的修法，这是它比一句「连接失败」有用的地方：
 //   - trawl 连不上 / 没配 → 说地址；
 //   - 人机验证/会话问题 → ErrNeedVerify（会自动重试，反复失败才说明代理有问题）；
 //   - 协议变了 → 握手/解密失败，那就要更新页面脚本。
-func (s *Service) TestLTX(ctx context.Context) LTXTestResult {
-	client, err := s.ltxClient()
-	if err != nil {
-		return LTXTestResult{Message: err.Error()}
-	}
-	if client == nil {
-		return LTXTestResult{
-			Message: "未配置 trawl：这一站有 Cloudflare 盾 + 人机验证，必须先配它才能取数据",
+func (s *Service) TestLTX(ctx context.Context, trawlOverride string) LTXTestResult {
+	trawlURL := strings.TrimSpace(trawlOverride)
+	var client *ltx.Client
+	if trawlURL != "" {
+		// 草稿值：现建一个临时客户端，完全不碰 s.ltxClientCached。
+		c, err := ltx.New(ltx.Options{
+			BaseURL:  strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
+			TrawlURL: trawlURL,
+			ProxyURL: s.ltxProxyURL(),
+		})
+		if err != nil {
+			return LTXTestResult{Message: err.Error()}
 		}
+		client = c
+	} else {
+		c, err := s.ltxClient()
+		if err != nil {
+			return LTXTestResult{Message: err.Error()}
+		}
+		if c == nil {
+			return LTXTestResult{
+				Message: "未配置 trawl：这一站有 Cloudflare 盾 + 人机验证，必须先配它才能取数据",
+			}
+		}
+		client = c
 	}
+
 	res, err := client.Items(ctx, 0, 1)
 	if err != nil {
 		if errors.Is(err, ltx.ErrNeedVerify) {
@@ -322,6 +342,18 @@ func (s *Service) TestLTX(ctx context.Context) LTXTestResult {
 		return LTXTestResult{Message: err.Error()}
 	}
 	return LTXTestResult{OK: true, Message: "连通成功（过盾 + 握手 + 解密正常）", Total: res.Total}
+}
+
+// ltxProxyURL 是 LTX 那一档出网用的代理（受「走全局代理」开关控制）。
+//
+// 抽出来是因为两处要用：常驻客户端（ltxClient）与临时客户端（TestLTX 的草稿值）。
+// 各写一遍迟早会有一处漏掉开关判断 —— 而两边判断不一致的表现是
+// 「测试连接通了、实际查询却不通」。
+func (s *Service) ltxProxyURL() string {
+	if s.settings != nil && s.settings.Bool(settings.KeyJavLTXUseProxy) {
+		return s.proxyURL()
+	}
+	return ""
 }
 
 // ————————————————————— 缓存 —————————————————————
@@ -474,10 +506,8 @@ func (s *Service) ltxClient() (*ltx.Client, error) {
 		return nil, nil
 	}
 	// 代理：默认开（直连会被判机房 IP，见设置键的注释）。
-	proxy := ""
-	if s.settings.Bool(settings.KeyJavLTXUseProxy) {
-		proxy = s.proxyURL()
-	}
+	// 与 TestLTX 的临时客户端共用同一个判断 —— 见 ltxProxyURL 的注释。
+	proxy := s.ltxProxyURL()
 
 	key := strings.Join([]string{
 		s.settings.StringAllowEmpty(settings.KeyJavLTXBase),

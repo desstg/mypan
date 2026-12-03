@@ -184,6 +184,15 @@ function snapshot() {
     api_base: draft.api_base,
     javbus_base: draft.javbus_base,
     site_base: draft.site_base,
+    // LTX 三项。**漏在这里的后果是「保存按钮永远不亮」**：snapshot 是用来
+    // 和基线比出「改没改」的，字段不参与比较 = 改了也不算脏 = isDirty 恒 false
+    // → 抽屉底部那颗保存按钮一直是灰的（2026-12-03 踩过：填了 trawl 地址
+    // 却点不了保存，用户看到的就是「填了也没用」）。
+    //
+    // 同步码与 password/token 同一套：只在用户**填了**的时候才算改动。
+    ltx_base: draft.ltx_base,
+    ltx_trawl_url: draft.ltx_trawl_url,
+    ltx_sync_code: draft.ltx_sync_code ? "changed" : "",
     use_proxy: draft.use_proxy,
     min_interval_ms: draft.min_interval_ms,
     request_gap_ms: draft.request_gap_ms,
@@ -351,7 +360,9 @@ async function doTest() {
 async function doTestLtx() {
   testingLtx.value = true;
   try {
-    const res = await testJavLTX();
+    // 带上**草稿值**：用户填完地址常常先点「测试」再点「保存」，
+    // 只读库里那份的话测到的是还没填的空地址，看起来就像「填了也连不上」。
+    const res = await testJavLTX(draft.ltx_trawl_url.trim());
     if (res.ok) toast.success(`${res.message}，目录 ${res.total} 部`);
     else toast.error(res.message);
   } catch (err) {
