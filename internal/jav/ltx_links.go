@@ -448,6 +448,18 @@ func (s *Service) ltxPending(codes ...string) bool {
 // 非阻塞、可重复调用（同一个番号第二次进来会被 queue 里的去重挡掉）。
 // 队列由 ltxWarmLoop 消费，见 loops.go。
 func (s *Service) enqueueLTXFetch(codes ...string) {
+	// 没配 trawl：直接不入队。
+	//
+	// 队列只有 ltxWarmLoop 会消费，而那个循环在 !ltxEnabled() 时整段 continue。
+	// 也就是说没配地址时排进去的东西**永远不会被处理**，只会堆到 256 条上限
+	// （详情页每打开一部没缓存的片就加一条）。虽然不会崩，但纯属浪费内存，
+	// 而且配置好之后会一次性涌出一大批陈旧的查询。
+	//
+	// 详情页那边已有同样的判断（catalog.go），这里再挡一道 —— 它是这道队列
+	// 的唯一入口，把判断放在入口比散在调用方可靠。
+	if !s.ltxEnabled() {
+		return
+	}
 	key := ltxCacheKeyOf(codes)
 	if key == "" {
 		return

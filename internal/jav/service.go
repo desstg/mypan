@@ -116,6 +116,17 @@ type Service struct {
 	// 不理会 retry_after 的后果是把它拖垮（见 ltx_warm.go 的 ErrRateLimited 注释）。
 	// 用 ltxMu 保护，与缓存共用一把锁（两者都是短临界区，没必要再加一把）。
 	ltxSweepPauseUntil time.Time
+	// ltxFailStreak 是**连续失败次数**（成功一次就归零），用来算指数退避。
+	//
+	// 为什么需要它：原来是「失败 → 固定等 2 分钟 → 重试同一批」。
+	// trawl 或网络挂一整晚的话，就等于整晚每 2 分钟打一次、把那批番号
+	// 反复塞回队列 —— 日志刷满、CPU 空转，而且**永远不会自己停下来**。
+	//
+	// 现在按 2→5→10→30 分钟递增（封顶 30 分钟），恢复后立刻归零。
+	// 用 ltxMu 保护。
+	ltxFailStreak int
+	// ltxFailLogged 记上一次失败是否已经打过日志（避免每次重试都刷一条）。
+	ltxFailLogged bool
 	srvClients map[int64]*serverClientRef
 
 	// rankMu / rankCache 是榜单的短期缓存（见 catalog.go 的 rankCacheTTL）。
