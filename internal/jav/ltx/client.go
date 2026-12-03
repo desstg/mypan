@@ -41,6 +41,26 @@ const defaultBase = "https://ltxlib.dpdns.org"
 // maxBodyBytes 限制响应读取量。
 const maxBodyBytes = 8 << 20
 
+// ErrRateLimited 表示站点回了「请求过于频繁」，并可能带一个建议等待秒数。
+//
+// 它是**必须被尊重的**，不是普通失败：站点明确说了「一分钟后再试」
+// （实测 `{"error":"请求过于频繁，请一分钟后再试","reason":"rate","retry_after":60}`），
+// 继续打只会让限流窗口越来越长，最终把 trawl 也拖垮
+// （2026-12-03 实测：后台扫全库时连着打，trawl 被 OOM 杀掉，整站不可用）。
+//
+// 上层（ltx_sweepOnce）据此**停一轮**，而不是换个番号接着问。
+type ErrRateLimited struct {
+	// RetryAfter 是站点建议的等待时长；0 表示没给（用默认值）。
+	RetryAfter time.Duration
+}
+
+func (e *ErrRateLimited) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("LTX 站限流：请 %s 后再试", e.RetryAfter)
+	}
+	return "LTX 站限流：请稍后再试"
+}
+
 // ErrNeedVerify 表示这一站的 Turnstile 人机验证没过（或会话被回收）。
 //
 // 它不是「失败」而是一个**可重试**的状态：上层置回未就绪、下次调用会重新

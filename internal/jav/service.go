@@ -110,6 +110,12 @@ type Service struct {
 	// 叠在打开详情上就是二十几秒。队列由 ltxWarmLoop 后台消费。
 	ltxQueueMu sync.Mutex
 	ltxQueue   map[string][]string
+	// ltxSweepPauseUntil 是「限流退避到什么时候」（零值 = 没在退避）。
+	//
+	// 站点回「请求过于频繁」时记下，后台扫全库的循环据此跳过整轮 ——
+	// 不理会 retry_after 的后果是把它拖垮（见 ltx_warm.go 的 ErrRateLimited 注释）。
+	// 用 ltxMu 保护，与缓存共用一把锁（两者都是短临界区，没必要再加一把）。
+	ltxSweepPauseUntil time.Time
 	srvClients map[int64]*serverClientRef
 
 	// rankMu / rankCache 是榜单的短期缓存（见 catalog.go 的 rankCacheTTL）。

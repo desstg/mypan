@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -152,6 +153,12 @@ func (c *Client) QueryCodes(ctx context.Context, codes []string) (QueryResult, e
 		if strings.Contains(out.Body, "人机验证") || strings.Contains(out.Body, `"verify"`) {
 			return QueryResult{}, ErrNeedVerify
 		}
+		// 限流：站点明确说了「一分钟后再试」并给了 retry_after。
+		// 必须当成一种**独立的、可等待**的状态返回，不能混进通用错误 ——
+		// 上层据此停一轮，而不是换个番号接着问（见 ErrRateLimited 的注释）。
+		if strings.Contains(out.Body, `"rate"`) || strings.Contains(out.Body, "请求过于频繁") {
+			return QueryResult{}, &ErrRateLimited{RetryAfter: parseRetryAfter(out.Body)}
+		}
 		return QueryResult{}, fmt.Errorf("LTX 查询失败（%s）: %s", out.Stage, truncate(out.Body+out.Msg, 240))
 	}
 
@@ -181,6 +188,50 @@ func (c *Client) QueryCodes(ctx context.Context, codes []string) (QueryResult, e
 	res := QueryResult{Items: confirmed, Total: resp.CatalogTotal}
 	c.queryCachePut(key, res)
 	return res, nil
+}
+
+// parseRetryAfter 从站点的限流响应里读出 retry_after 秒数。
+//
+// # 为什么要处理两种形态
+//
+// 站点原始响应是：
+//
+//	{"error":"请求过于频繁，请一分钟后再试","reason":"rate","retry_after":60}
+//
+// 但它到我们这儿时是**被包了一层的**：页面脚本返回的是
+// `{"ok":false,"stage":"query","body":"{…转义后的原始 JSON…}"}`，
+// 于是正文里的引号变成 `\"retry_after\":60`。
+//
+// 所以两种形态都要认：`"retry_after":` 与 `\"retry_after\":`。
+// 只认前者的话，真实链路上永远解析不出数值 —— 那等于限流保护形同虚设
+// （2026-12-03 那次 trawl 被拖垮就是这个原因之一）。
+//
+// 抠不到就给 0，由上层用默认等待时长兜底。
+func parseRetryAfter(body string) time.Duration {
+	var rest string
+	for _, key := range []string{`\"retry_after\"`, `"retry_after"`} {
+		if i := strings.Index(body, key); i >= 0 {
+			rest = body[i+len(key):]
+			break
+		}
+	}
+	if rest == "" {
+		return 0
+	}
+	// 跳过 `: ` 与可能的引号
+	rest = strings.TrimLeft(rest, " :\"")
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	secs, err := strconv.Atoi(rest[:end])
+	if err != nil || secs <= 0 || secs > 3600 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // queryScriptTemplate 是在页面里跑的查询脚本。
@@ -403,6 +454,7 @@ func NameOf(uri string) string {
 	}
 	return ""
 }
+
 
 
 

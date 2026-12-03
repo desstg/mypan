@@ -115,6 +115,27 @@ const (
 	// 站方的「待确认 → 已确认」是随时变的，而确认之后才有链接。
 	// 一天一次足够：再密也只是重复打人家的站。
 	ltxSweepRecheckAfter = 24 * time.Hour
+
+	// ltxSweepGap 是**批次之间的间隔**。
+	//
+	// ⚠️ 2026-12-03 加，起因是一次真实事故：群晖库 14318 部，后台一轮接一轮
+	// 无间隔地打，LTX 站回「请求过于频繁，请一分钟后再试」，而代码不理会
+	// retry_after 继续打 —— 最终把 trawl 拖到 OOM（Exited 137），
+	// 用户点「测试连接」直接 504。
+	//
+	// 4 秒一批（每批 20 部）= 每分钟 15 个请求。14318 部约 48 分钟扫完一轮，
+	// 慢是慢，但不会打垮站方，也不会把自己唯一的浏览器池拖死。
+	ltxSweepGap = 4 * time.Second
+
+	// ltxSweepBatchesPerRound 是**一轮最多跑几批**。
+	//
+	// 与 ltxSweepGap 一起构成节奏：一轮最多 20 批（400 部、约 80 秒），
+	// 跑完就退出，等下一个 tick 再来。这样「用户随时可能进来」这件事
+	// 不会被一整轮长任务挡住太久。
+	ltxSweepBatchesPerRound = 20
+
+	// ltxSweepRateBackoff 是站点限流但**没给 retry_after** 时的兜底等待。
+	ltxSweepRateBackoff = 5 * time.Minute
 )
 
 // ltxSweepOnce 取一批「还没查过 / 查得太旧」的片子去问 LTX 站。
@@ -127,10 +148,17 @@ const (
 // 只存**已确认**的：QueryCodes 已经把 pending/missing/waiting 过滤掉了
 // （见 ltx/items.go），所以走到 saveLTXMagnets 的都是站方确认过的。
 func (s *Service) ltxSweepOnce(ctx context.Context, batch int, budget time.Duration) {
+	// 限流退避还没到期：这一轮直接跳过（见 ErrRateLimited 的注释）。
+	if until := s.ltxSweepPausedUntil(); !until.IsZero() && time.Now().Before(until) {
+		return
+	}
 	if batch <= 0 {
 		batch = ltxSweepBatch
 	}
 	deadline := time.Now().Add(budget)
+	// n 数这一轮跑了几批（用于 ltxSweepBatchesPerRound 的上限判断，
+	// 也用于限流日志里报进度）。
+	n := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -172,6 +200,30 @@ func (s *Service) ltxSweepOnce(ctx context.Context, batch int, budget time.Durat
 		started := time.Now()
 		shares, err := s.LTXLinks(ctx, codes...)
 		if err != nil {
+			// —— 限流 ——
+			//
+			// ⚠️ 这是 2026-12-03 那次事故的直接原因，必须**立刻停一轮**：
+			// 站点明确回了「请一分钟后再试」并给了 retry_after，继续打只会
+			// 让窗口越来越长，最终把 trawl 拖到 OOM（群晖实测：trawl 被杀，
+			// 用户点「测试连接」就 504）。
+			//
+			// 本机 416 部 30 秒扫完，看不出问题；群晖 14318 部要打 700 多轮，
+			// 必然触发。尊重 retry_after 是唯一正确的做法。
+			var rl *ltx.ErrRateLimited
+			if errors.As(err, &rl) {
+				wait := rl.RetryAfter
+				if wait <= 0 {
+					wait = ltxSweepRateBackoff
+				}
+				// 按 retry_after 退化到「这一轮不再扫」，并把等待时长记到
+				// s.ltxSweepPauseUntil —— 下一轮 tick 醒来若还没到点就直接跳过。
+				s.ltxMu.Lock()
+				s.ltxSweepPauseUntil = time.Now().Add(wait)
+				s.ltxMu.Unlock()
+				s.logWarn("jav ltx sweep rate-limited, pausing",
+					"wait", wait.String(), "movies_done", n)
+				return
+			}
 			if errors.Is(err, ltx.ErrNeedVerify) {
 				s.logWarn("jav ltx sweep needs verification", "err", err.Error())
 			} else {
@@ -181,10 +233,37 @@ func (s *Service) ltxSweepOnce(ctx context.Context, batch int, budget time.Durat
 		}
 		// 无论查到没查到，都要**记账**：不然下一轮还会取到同一批。
 		s.markLTXChecked(ctx, movies)
+		n++
 		s.logInfo("jav ltx sweep ok",
 			"movies", len(movies), "links", len(shares),
 			"elapsed_ms", time.Since(started).Milliseconds())
+
+		// —— 每轮批数上限 ——
+		//
+		// 一轮扫满预算（120 秒）意味着连着打了上百个请求。改成「一轮最多几批」，
+		// 剩下的留到下一轮 tick —— 有节奏地铺，而不是一口气把人家站点打疼。
+		if n >= ltxSweepBatchesPerRound {
+			s.logInfo("jav ltx sweep round done", "batches", n)
+			return
+		}
+
+		// —— 批次之间的间隔 ——
+		//
+		// 站点没有公开的 QPS 限制，实测「打快了就限流」。4 秒一批 ≈ 每分钟 15 个
+		// 请求，对 14318 部来说约 48 分钟扫完一轮 —— 慢，但不会把站方和 trawl 打垮。
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(ltxSweepGap):
+		}
 	}
+}
+
+// ltxSweepPausedUntil 读「限流退避到什么时候」（零值 = 没在退避）。
+func (s *Service) ltxSweepPausedUntil() time.Time {
+	s.ltxMu.Lock()
+	defer s.ltxMu.Unlock()
+	return s.ltxSweepPauseUntil
 }
 
 // markLTXChecked 记下这批片子「刚查过 LTX」。
