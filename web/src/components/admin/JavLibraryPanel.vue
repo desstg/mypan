@@ -55,6 +55,13 @@ const props = defineProps<{
    * 区别只是来源：这一条来自详情抽屉的「关联清单」，那条来自搜索结果里点了一张卡。
    */
   listTarget?: { id: string; name: string } | null;
+  /**
+   * 只列「有 LTX 链接的影片」（影库旁边那个 LTX tab）。
+   *
+   * 版式、筛选、分页、卡片、点击打开详情全部与影库**同一套代码** ——
+   * 差别只有请求里多带一个 `ltx=1`，以及空列表时的文案。
+   */
+  ltxOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -297,6 +304,8 @@ async function loadLocal(append = false) {
       dir: sortDir.value,
       page: page.value,
       page_size: pageSize,
+      // LTX tab：后端只回「有 LTX 链接的影片」，其余逻辑与影库完全一致。
+      ltx: props.ltxOnly ? "1" : undefined,
     });
     if (seq !== reqSeq) return;
     const list = res.items ?? [];
@@ -890,6 +899,7 @@ defineExpose({ reload });
           {{ numberHint }}
         </div>
       </div>
+      <div v-else-if="ltxOnly">库里还没有带 LTX 链接的影片。等后台扫到 LTX 资源后会自动出现在这里。</div>
       <div v-else>影库为空，去榜单或搜索里找几部入库吧。</div>
     </div>
 

@@ -626,6 +626,16 @@ type JavMovieRepository interface {
 	// MarkLTXChecked 记下这批影片「刚查过 LTX」（成功失败都记，否则会反复重查）。
 	MarkLTXChecked(ctx context.Context, movieIDs []string) error
 
+	// MarkHasLTX 把一部片标成「拿到过 LTX 链接」（列 has_ltx）。
+	//
+	// 幂等，重复标不报错。写入点有两处，都在 jav 包里：
+	//   - 磁链入库时（`saveMagnet`）：source='ltx' 或 quality.LTXMarked 命中；
+	//   - 解析评论区时（`commentMagnets`）：正文/链接名里标了 LTX 的那些。
+	//
+	// 为什么要落库而不是筛选时现算：评论区那一路的判据（LTXMarked）要连着正文
+	// 一起看，SQL 写不出来；而列表页按它筛，不沉淀就永远是「打开一次算一次」。
+	MarkHasLTX(ctx context.Context, movieID string) error
+
 	// PendingDetailMovieIDs 取「**从没抓过详情**」的影片 id（raw_json 为空），
 	// 最近碰过的优先。给后台详情回填循环用（见 jav/loops.go 的 detailBackfillLoop）。
 	//
@@ -659,8 +669,15 @@ type JavMovieFilter struct {
 	Desc        bool
 	NumberOnly  bool
 	NumberExact string
-	Limit       int
-	Offset      int
+	// LTXOnly 只列「有 LTX 链接的影片」。
+	//
+	// 判据是 `jav_magnets.source = 'ltx'`（那张表里存着从 LTX 资源库拿到的链接）。
+	// 它与「详情页的 LTX 链接 tab」不完全等价：那个 tab 还会算上评论区里被标成
+	// LTX 的分享，而那些是**渲染时判定的**，库里没有对应标志位 ——
+	// 想按它筛就得把判定规则搬进 SQL，不值得，也没人要求。
+	LTXOnly bool
+	Limit   int
+	Offset  int
 }
 
 // JavMagnetRepository 管理磁链。

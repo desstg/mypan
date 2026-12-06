@@ -35,8 +35,9 @@ const TAB_JAV = "jav";
 // 番号是个**分组**：它自己不再是内容 Tab，真正的两档是展开出来的子项。
 const TAB_JAV_RANK = "jav-rank";
 const TAB_JAV_LIB = "jav-lib";
+const TAB_JAV_LTX = "jav-ltx";
 const TAB_JAV_SUB = "jav-sub";
-const JAV_CHILD_TABS: readonly string[] = [TAB_JAV_RANK, TAB_JAV_LIB, TAB_JAV_SUB];
+const JAV_CHILD_TABS: readonly string[] = [TAB_JAV_RANK, TAB_JAV_LIB, TAB_JAV_LTX, TAB_JAV_SUB];
 
 /**
  * 番号功能是否可见。
@@ -97,6 +98,7 @@ const TABS = computed(() => [
           ? [
               { key: TAB_JAV_RANK, label: "榜单" },
               { key: TAB_JAV_LIB, label: "影库" },
+              { key: TAB_JAV_LTX, label: "LTX" },
               { key: TAB_JAV_SUB, label: "订阅" },
             ]
           : []),
@@ -628,6 +630,25 @@ onMounted(async () => {
       @clear-list="javList = null"
     />
 
+    <!-- LTX：只列「有 LTX 链接的影片」。版式/筛选/分页/打开详情全部复用影库那一套，
+         差别只有请求多带一个 ltx=1 —— 所以这里就是同一个组件多传一个 prop。 -->
+    <JavLibraryPanel
+      v-else-if="activeTab === TAB_JAV_LTX"
+      ltx-only
+      :keyword="''"
+      :search-type="javSearchType"
+      :tag="''"
+      :subscribed-keys="javSubscribedKeys"
+      :list-target="null"
+      @open="openJavMovie"
+      @subscribe="toggleJavSubscribe"
+      @subscribe-actor="toggleJavActorSubscribe"
+      @subscribe-list="toggleJavListSubscribe"
+      @clear-search="clearJavSearch"
+      @clear-tag="javTag = ''"
+      @clear-list="javList = null"
+    />
+
     <JavSubscribePanel
       v-else-if="activeTab === TAB_JAV_SUB"
       ref="javSubPanelRef"
@@ -741,3 +762,4 @@ onMounted(async () => {
   }
 }
 </style>
+

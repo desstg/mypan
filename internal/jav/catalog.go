@@ -121,6 +121,11 @@ func (s *Service) Search(ctx context.Context, p SearchParams) (SearchResult, err
 		batch, berr := client.SearchPage(ctx, keyword, upstreamType, page, searchUpstreamPageSize, fromRecent, sortBy)
 		if berr != nil {
 			if len(all) == 0 {
+				// 未登录时 API 全线拒绝，但官网搜索页匿名可读 —— 先试它，
+				// 拿不到再回落到本地库（见 htmlfallback.go）。
+				if res, ok := s.searchFromSite(ctx, keyword, p); ok {
+					return res, nil
+				}
 				return s.searchLocal(ctx, keyword, p, berr)
 			}
 			// 已经拿到一部分就先用着：翻到第 7 页才断的情况不该把前 6 页也丢掉。
@@ -470,6 +475,8 @@ type rankCacheEntry struct {
 	movies  []MovieCard
 	actors  []ActorView
 	total   int
+	source  string
+	notice  string
 	fetched time.Time
 }
 
@@ -520,6 +527,13 @@ type RankingResult struct {
 	// Total 是这一档的总条数。日/周/月榜=整榜条数（官网一次给全，实测固定 60），
 	// 演员榜=演员数，Top250=250。
 	Total int
+	// Source 说明这批数据是哪来的：upstream（移动端 API）/ site（官网 HTML 降级）。
+	//
+	// 为什么要往上报：未登录时榜单其实来自**官网页面**（一页 40~60 条、只有这几档），
+	// 而界面原来什么都没说 —— 用户会以为「今天榜单就这么点片子」。
+	Source string
+	// Notice 是给界面看的一句话（降级时非空）。
+	Notice string
 }
 
 // cacheKey 是榜单缓存键。**每一个会改变结果的入参都要在这里** ——
@@ -542,7 +556,7 @@ func (s *Service) Ranking(ctx context.Context, q RankingQuery) (RankingResult, e
 	key := q.cacheKey()
 	if !q.Refresh {
 		if e, ok := s.rankCacheGet(key); ok {
-			return RankingResult{Movies: e.movies, Actors: e.actors, Total: e.total}, nil
+			return RankingResult{Movies: e.movies, Actors: e.actors, Total: e.total, Source: e.source, Notice: e.notice}, nil
 		}
 	}
 
@@ -550,7 +564,7 @@ func (s *Service) Ranking(ctx context.Context, q RankingQuery) (RankingResult, e
 	if err != nil {
 		return RankingResult{}, err
 	}
-	s.rankCachePut(key, rankCacheEntry{movies: res.Movies, actors: res.Actors, total: res.Total})
+	s.rankCachePut(key, rankCacheEntry{movies: res.Movies, actors: res.Actors, total: res.Total, source: res.Source, notice: res.Notice})
 	return res, nil
 }
 
@@ -570,7 +584,13 @@ func (s *Service) rankingUpstream(ctx context.Context, q RankingQuery) (RankingR
 		// 所以前端不给这一档；真传进来也照上游的结果走，不额外造一个假分类。
 		actors, err := client.ActorRank(ctx, orDefault(q.Type, "0"), 1, actorRankLimit)
 		if err != nil {
-			return RankingResult{}, upstreamErr(err)
+			// 与影片榜同一个理由：`/v1/rankings/actors` 从 2026-12 起也要登录，
+			// 而官网演员榜匿名可读（见 javdb/htmlactors.go）。
+			if list, ok := s.actorRankFromSite(ctx, client, q.Type); ok {
+				actors = list
+			} else {
+				return RankingResult{}, upstreamErr(err)
+			}
 		}
 		out := make([]ActorView, 0, len(actors))
 		for _, a := range actors {
@@ -580,14 +600,22 @@ func (s *Service) rankingUpstream(ctx context.Context, q RankingQuery) (RankingR
 			})
 			out = append(out, ActorView{ID: a.ID, Name: a.Name, AvatarURL: a.AvatarURL, Gender: a.Gender.Int()})
 		}
-		return RankingResult{Actors: out, Total: len(out)}, nil
+		return RankingResult{Actors: out, Total: len(out), Source: SourceUpstream}, nil
 
 	case RankingTop250:
 		movies, err := client.Top250(ctx, q.Type, q.TypeValue, q.Page, top250PageSize)
+		if errors.Is(err, javdb.ErrNoToken) && s.autoReloginSync(ctx) {
+			// 本地就没有 token（不发请求、也就不会有 OnAuthError 回调）：
+			// 有账号密码的话当场登一次再打一遍，别让用户对着「该接口需要登录」
+			// 去手动点按钮 —— 那是旧版最烦人的一处。
+			if fresh, cerr := s.javdbClient(); cerr == nil {
+				movies, err = fresh.Top250(ctx, q.Type, q.TypeValue, q.Page, top250PageSize)
+			}
+		}
 		if err != nil {
 			return RankingResult{}, upstreamErr(err)
 		}
-		return RankingResult{Movies: s.rankCards(ctx, movies), Total: top250Total}, nil
+		return RankingResult{Movies: s.rankCards(ctx, movies), Total: top250Total, Source: SourceUpstream}, nil
 
 	case RankingDaily, RankingWeekly, RankingMonthly:
 		// 日/周/月榜走移动端 API 的 `/v1/rankings?period=&type=`。
@@ -601,18 +629,24 @@ func (s *Service) rankingUpstream(ctx context.Context, q RankingQuery) (RankingR
 		// （内网那套 DB Online 用的也是这个端点），并且**不需要 token**。
 		movies, err := client.Hot(ctx, q.Kind, q.Type)
 		if err != nil {
+			// 上游 2026-12 起把 `/v1/rankings` 也收紧成必须登录。
+			// 「只有 TOP250 要登录」是用户的心智模型，官网排行榜页正是匿名可读的，
+			// 所以这里先试官网，再决定要不要把错误报出去 —— 见 htmlfallback.go。
+			if res, ok := s.rankingFromSite(ctx, q); ok {
+				return res, nil
+			}
 			return RankingResult{}, upstreamErr(err)
 		}
 		// 上游一次给整榜（实测固定 60 条），本地切片翻页 —— 省掉重复请求。
 		start := (q.Page - 1) * hotPageSize
 		if start >= len(movies) {
-			return RankingResult{Movies: []MovieCard{}, Total: len(movies)}, nil
+			return RankingResult{Movies: []MovieCard{}, Total: len(movies), Source: SourceUpstream}, nil
 		}
 		end := start + hotPageSize
 		if end > len(movies) {
 			end = len(movies)
 		}
-		return RankingResult{Movies: s.rankCards(ctx, movies[start:end]), Total: len(movies)}, nil
+		return RankingResult{Movies: s.rankCards(ctx, movies[start:end]), Total: len(movies), Source: SourceUpstream}, nil
 
 	default:
 		return RankingResult{}, domain.Errorf(domain.CodeValidation, "未知的榜单类型：%s", q.Kind)
@@ -843,6 +877,14 @@ func (s *Service) ingestMovie(ctx context.Context, id string, enrich bool) (*dom
 		return nil, err
 	}
 	raw, err := client.Movie(ctx, id)
+	if err != nil {
+		// 详情接口从 2026-12 起也要登录了，而它是**刮削的地基**：
+		// 没有它就没有番号/标题/封面/片商/演员，磁链抓到也没处挂。
+		// 官网详情页匿名可读（字段齐全，只少简介），所以身份类错误改走它。
+		if mv, ok := s.movieFromSite(ctx, client, id, err); ok {
+			raw, err = mv, nil
+		}
+	}
 	if err != nil {
 		return nil, upstreamErr(err)
 	}
@@ -1609,7 +1651,7 @@ func (s *Service) ingestMagnets(ctx context.Context, movie *domain.JavMovie) err
 	if id != "" {
 		if client, err := s.javdbClient(); err != nil {
 			lastErr = err
-		} else if items, err := client.MagnetsByID(ctx, id); err != nil {
+		} else if items, err := s.magnetsByIDWithFallback(ctx, client, id); err != nil {
 			// 明确回「没有」**不算失败**：冷门片、素人片、被下架的片都是这样，
 			// 而且这是常态（实测每轮都在刷 `jav javdb magnets failed`）。
 			// 混在 warn 里会让「上游真的挂了」看不出来 —— 与 JAVBUS 的 404
@@ -1778,6 +1820,16 @@ func (s *Service) saveMagnet(ctx context.Context, movie *domain.JavMovie, code, 
 	if _, err := s.magnets.Upsert(ctx, &rec); err != nil {
 		s.logWarn("jav upsert magnet failed", "code", code, "source", source, "err", err)
 		return false
+	}
+	// 顺手给影片打上「有 LTX 链接」的标记 —— 两种来源在这里合成一个判据：
+	//   - source = ltx：从 LTX 资源库拉回来的；
+	//   - 其余来源（磁链表 javbus/javdb）里，文件名或链接名标了 LTX 的。
+	//
+	// 打不上也不影响主流程，但列表页那个 LTX tab 就靠它筛，所以失败要留痕。
+	if rec.Source == domain.JavSourceLTX || quality.LTXMarked(rec.Magnet, rec.Name, "", rec.Source == domain.JavSourceComment) {
+		if err := s.movies.MarkHasLTX(ctx, movie.ID); err != nil {
+			s.logWarn("jav mark has_ltx failed", "movie", movie.ID, "code", code, "err", err)
+		}
 	}
 	return true
 }
@@ -2085,4 +2137,3 @@ func (s *Service) SetSidecarSyncSink(fn SidecarSyncSink) {
 	defer s.mu.Unlock()
 	s.sidecarSyncSink = fn
 }
-

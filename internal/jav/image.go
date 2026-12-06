@@ -6,12 +6,20 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"litepan/internal/domain"
 	"litepan/internal/jav/javdb"
 	"litepan/internal/settings"
+)
+
+// imageWarnMu / imageWarned 是 warnImageOnce 的去重表。
+var (
+	imageWarnMu sync.Mutex
+	imageWarned = map[string]struct{}{}
 )
 
 // 图片代理。
@@ -47,12 +55,17 @@ const scrambledMarker = "/rhe951l4q/"
 var allowedImageHosts = map[string]struct{}{
 	"tp.spfcas.com":    {},
 	"c0.jdbstatic.com": {},
-	"javdb.com":        {},
-	"www.javdb.com":    {},
-	"avdb.com":         {},
-	"javbus.com":       {},
-	"www.javbus.com":   {},
-	"pics.javbus.com":  {},
+	// tp.mllsh.com 是上游 2026-12 起换用的**新**封面 CDN：同一批影片的
+	// cover_url / thumb_url 已经指向它（实测 Top250 与本地库里都有，占样本 2/3）。
+	// 没加白名单的表现是接口直接 403「不允许代理该域名」，而卡片就是一片空白 ——
+	// 2026-12-06 的「很多卡片图片显示不了」就是这一条。
+	"tp.mllsh.com":    {},
+	"javdb.com":       {},
+	"www.javdb.com":   {},
+	"avdb.com":        {},
+	"javbus.com":      {},
+	"www.javbus.com":  {},
+	"pics.javbus.com": {},
 	// pics.dmm.co.jp 是 avbase 给演员头像用的那个图床（`mono/actjpgs/*.jpg`）。
 	// 本机直连不通，与 JAVDB 那两个 CDN 一样要经后端；见 javwall_actor_profile.go。
 	"pics.dmm.co.jp": {},
@@ -78,7 +91,7 @@ func imageAllowedHost(host string) bool {
 	if _, ok := allowedImageHosts[host]; ok {
 		return true
 	}
-	for _, suffix := range []string{".jdbstatic.com", ".spfcas.com", ".javbus.com", ".javdb.com"} {
+	for _, suffix := range []string{".jdbstatic.com", ".spfcas.com", ".mllsh.com", ".javbus.com", ".javdb.com"} {
 		if strings.HasSuffix(host, suffix) {
 			return true
 		}
@@ -107,6 +120,11 @@ func (s *Service) FetchImage(ctx context.Context, rawURL string) ([]byte, string
 		return nil, "", domain.Errorf(domain.CodeValidation, "图片地址必须是 http/https")
 	}
 	if !imageAllowedHost(parsed.Hostname()) {
+		// 这里必须留一条**日志**。白名单是手工列域名，而上游换 CDN 是常态
+		// （2026-12 就把封面挪到了 tp.mllsh.com）：当时接口只回 403、
+		// 界面上是一片空白，服务端日志里**一个字都没有**，只能靠人翻代码去找。
+		s.warnImageOnce("host|"+parsed.Hostname(), "jav image host not allowed",
+			"host", parsed.Hostname(), "url", rawURL)
 		return nil, "", domain.Errorf(domain.CodePermissionDenied, "不允许代理该域名：%s", parsed.Hostname())
 	}
 
@@ -144,10 +162,22 @@ func (s *Service) FetchImage(ctx context.Context, rawURL string) ([]byte, string
 			return nil, "", upstreamErr(err)
 		}
 	}
-	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
+		// 主 CDN 挂了就换同族的另一个（spfcas ↔ mllsh）。
+		//
+		// 上游 2026-12 把封面挪到了 tp.mllsh.com，但**已有的库数据里两种域名都有**，
+		// 将来只会慢慢混得更多。写死一个「当前正确的域名」迟早再坏一次 ——
+		// 两个都试，谁通用谁。
+		if data, ctype, ok := s.tryAlternateImageHost(ctx, rawURL, parsed); ok {
+			return data, ctype, nil
+		}
+		s.warnImageOnce("status|"+parsed.Hostname()+"|"+strconv.Itoa(resp.StatusCode),
+			"jav image upstream failed",
+			"host", parsed.Hostname(), "status", resp.StatusCode, "url", rawURL)
 		return nil, "", domain.Errorf(domain.CodeDriverError, "上游返回 HTTP %d", resp.StatusCode)
 	}
+	defer func() { _ = resp.Body.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, imgMaxBytes))
 	if err != nil {
@@ -189,6 +219,76 @@ func (s *Service) proxiedImageClient() *http.Client {
 			IdleConnTimeout:     60 * time.Second,
 		},
 	}
+}
+
+// tryAlternateImageHost 在**主 CDN 失败**时换同族的另一个域名再试一次。
+//
+// 只在这两个封面域名之间换（`tp.spfcas.com` ↔ `tp.mllsh.com`）：它们是同一份
+// 混淆文件的两个出口，路径可以直接搬。别的域名（dmm / wikimedia / javbus）没有
+// 等价出口，换了也是 404。
+func (s *Service) tryAlternateImageHost(ctx context.Context, rawURL string, parsed *url.URL) ([]byte, string, bool) {
+	altHost := ""
+	switch parsed.Hostname() {
+	case "tp.spfcas.com":
+		altHost = "tp.mllsh.com"
+	case "tp.mllsh.com":
+		altHost = "tp.spfcas.com"
+	default:
+		return nil, "", false
+	}
+	altURL := *parsed
+	altURL.Host = altHost
+	alt := altURL.String()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, alt, nil)
+	if err != nil {
+		return nil, "", false
+	}
+	req.Header.Set("User-Agent", imgUA)
+	req.Header.Set("Referer", "https://javdb.com/")
+
+	resp, err := s.imageClient.Do(req)
+	if err != nil {
+		if proxied := s.proxiedImageClient(); proxied != nil {
+			if r2, err2 := proxied.Do(req.Clone(ctx)); err2 == nil {
+				resp, err = r2, nil
+			}
+		}
+		if err != nil {
+			return nil, "", false
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, imgMaxBytes))
+	if err != nil || len(data) == 0 {
+		return nil, "", false
+	}
+	if strings.Contains(altURL.Path, scrambledMarker) {
+		data = decodeScrambled(data)
+	}
+	s.warnImageOnce("alt|"+parsed.Hostname(), "jav image host fallback",
+		"from", parsed.Hostname(), "to", altHost, "url", rawURL)
+	return data, imageContentType(altURL.Path), true
+}
+
+// warnImageOnce 对「同一个原因」只打一条日志。
+//
+// 一页卡片就是几十张图：白名单漏一个域名时，一次刷页会打几十条一模一样的 warn，
+// 日志立刻被刷满，反而把别的线索挤掉。去重键取「原因 + 域名(+状态码)」。
+func (s *Service) warnImageOnce(key, msg string, args ...any) {
+	imageWarnMu.Lock()
+	if _, ok := imageWarned[key]; ok {
+		imageWarnMu.Unlock()
+		return
+	}
+	if len(imageWarned) < 200 {
+		imageWarned[key] = struct{}{}
+	}
+	imageWarnMu.Unlock()
+	s.logWarn(msg, args...)
 }
 
 // decodeScrambled 解码 JAVDB 的混淆图片。

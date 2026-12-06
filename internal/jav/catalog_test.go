@@ -38,12 +38,20 @@ type stubJavdb struct {
 	// hotCalls 记的是**调用参数**（period|type），用来验「换类型是另一次上游调用」。
 	hotResult []javdb.Movie
 	hotCalls  []string
+	// hotErr 让「热榜被上游拒绝 → 走官网」这条降级可测（见 htmlfallback_test.go）。
+	hotErr error
 	// top250Result / top250Calls 给 Top250 用：记录 (type, typeValue) 好验参数透传。
 	top250Result []javdb.Movie
 	top250Calls  []string
+	// top250Err 让「token 失效 / 账号被封」这两条路可测（见 login_status_test.go）。
+	top250Err error
+	// top250ErrOnce 只让**第一次**调用报错，用来验「当场自动重登后重试一次」。
+	top250ErrOnce error
 	// actorRankResult / actorRankCalls 给演员榜用。
 	actorRankResult []javdb.Actor
 	actorRankCalls  []string
+	// actorRankErr 让「演员榜被上游拒绝 → 走官网」这条降级可测。
+	actorRankErr error
 	// relatedResult / relatedErr / relatedCalls 给「关联清单」那一档用。
 	relatedResult []javdb.RelatedList
 	relatedErr    error
@@ -70,9 +78,67 @@ type stubJavdb struct {
 	magnetsByID   []javdb.Magnet
 	magnetByIDErr error
 	magnetCalls   []string
+	// loginErr / loginToken 给「账号密码登录」那条路用。
+	// 默认回 "tok"，封号/密码错由 loginErr 模拟。
+	loginErr   error
+	loginToken string
+	// loginCalls 记那次登录被调了几次（自动重登用例要验「没有反复撞」）。
+	loginCalls int
+	// —— 官网 HTML 通道（未登录降级，见 htmlfallback.go）——
+	// 默认全空：调不到就当好这条路不存在，用例要验降级时自己填。
+	siteRankResult  []javdb.Movie
+	siteRankErr     error
+	siteRankCalls   []string
+	siteSearchRes   []javdb.Movie
+	siteSearchErr   error
+	siteSearchCalls []string
+	siteMagnetRes   []javdb.Magnet
+	siteMagnetErr   error
+	siteMagnetCalls []string
+	siteActorRes    []javdb.Actor
+	siteActorErr    error
+	siteActorCalls  []string
+	// 官网详情页（未登录降级，刮削的元数据来源）。
+	siteMovieRes   javdb.Movie
+	siteMovieErr   error
+	siteMovieCalls []string
 }
 
-func (s *stubJavdb) Login(context.Context, string, string) (string, error) { return "tok", nil }
+func (s *stubJavdb) RankingsHTML(_ context.Context, period, contentType string) ([]javdb.Movie, error) {
+	s.siteRankCalls = append(s.siteRankCalls, period+"|"+contentType)
+	return s.siteRankResult, s.siteRankErr
+}
+
+func (s *stubJavdb) SearchHTML(_ context.Context, keyword string, page int) ([]javdb.Movie, error) {
+	s.siteSearchCalls = append(s.siteSearchCalls, keyword+"|"+itoa(int64(page)))
+	return s.siteSearchRes, s.siteSearchErr
+}
+
+func (s *stubJavdb) MovieMagnetsHTML(_ context.Context, movieID string) ([]javdb.Magnet, error) {
+	s.siteMagnetCalls = append(s.siteMagnetCalls, movieID)
+	return s.siteMagnetRes, s.siteMagnetErr
+}
+
+func (s *stubJavdb) ActorRankHTML(_ context.Context, contentType string) ([]javdb.Actor, error) {
+	s.siteActorCalls = append(s.siteActorCalls, contentType)
+	return s.siteActorRes, s.siteActorErr
+}
+
+func (s *stubJavdb) MovieHTML(_ context.Context, movieID string) (javdb.Movie, error) {
+	s.siteMovieCalls = append(s.siteMovieCalls, movieID)
+	return s.siteMovieRes, s.siteMovieErr
+}
+
+func (s *stubJavdb) Login(context.Context, string, string) (string, error) {
+	s.loginCalls++
+	if s.loginErr != nil {
+		return "", s.loginErr
+	}
+	if s.loginToken != "" {
+		return s.loginToken, nil
+	}
+	return "tok", nil
+}
 
 func (s *stubJavdb) Search(context.Context, string, string, int, int) ([]javdb.Movie, error) {
 	return s.searchResult, s.searchErr
@@ -129,16 +195,30 @@ func (s *stubJavdb) Reviews(_ context.Context, _ string, page, _ int) (javdb.Rev
 // Hot 是日/周/月榜的上游（`/v1/rankings`）。记录 period|type 好验参数透传与缓存键。
 func (s *stubJavdb) Hot(_ context.Context, period, rankType string) ([]javdb.Movie, error) {
 	s.hotCalls = append(s.hotCalls, period+"|"+rankType)
+	if s.hotErr != nil {
+		return nil, s.hotErr
+	}
 	return s.hotResult, nil
 }
 
 func (s *stubJavdb) Top250(_ context.Context, typeParam, typeValue string, _, _ int) ([]javdb.Movie, error) {
 	s.top250Calls = append(s.top250Calls, typeParam+"|"+typeValue)
+	if s.top250ErrOnce != nil {
+		err := s.top250ErrOnce
+		s.top250ErrOnce = nil
+		return nil, err
+	}
+	if s.top250Err != nil {
+		return nil, s.top250Err
+	}
 	return s.top250Result, nil
 }
 
 func (s *stubJavdb) ActorRank(_ context.Context, typeValue string, _, _ int) ([]javdb.Actor, error) {
 	s.actorRankCalls = append(s.actorRankCalls, typeValue)
+	if s.actorRankErr != nil {
+		return nil, s.actorRankErr
+	}
 	return s.actorRankResult, nil
 }
 func (s *stubJavdb) Related(context.Context, string, int) ([]javdb.RelatedList, error) {

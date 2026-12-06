@@ -90,11 +90,11 @@ type Service struct {
 	// 与 tgsubscribe 的 preview / pansou 同一套模式。之所以不在每次请求时
 	// 现构造：客户端内部要维护限流时间戳与 token，现构造等于每次都重置限流，
 	// 「抓取间隔」这条设置会完全失效。
-	clientMu   sync.Mutex
-	dbClient   *javdb.Client
-	dbKey      string
-	busClient  *javbus.Client
-	busKey     string
+	clientMu  sync.Mutex
+	dbClient  *javdb.Client
+	dbKey     string
+	busClient *javbus.Client
+	busKey    string
 	// ltxClient 是 LTX 资源库客户端（详情页「LTX 链接」那一档）。
 	//
 	// 单独一份而不是塞进 dbClient：它打的是**另一个站**，走 FlareSolverr，
@@ -127,7 +127,7 @@ type Service struct {
 	ltxFailStreak int
 	// ltxFailLogged 记上一次失败是否已经打过日志（避免每次重试都刷一条）。
 	ltxFailLogged bool
-	srvClients map[int64]*serverClientRef
+	srvClients    map[int64]*serverClientRef
 
 	// rankMu / rankCache 是榜单的短期缓存（见 catalog.go 的 rankCacheTTL）。
 	//
@@ -147,6 +147,20 @@ type Service struct {
 	// 测试注入口。生产代码永远不设置它们。
 	testJavdb  JavdbClient
 	testJavbus JavbusClient
+
+	// authMu / lastAuthReport 是「登录状态」的写入去重。
+	//
+	// 上游 token 失效后，**每一个**请求都会回同一条 auth 错（Top250、演员榜、
+	// 后台订阅检查……），不去重就是几百次写库。记的是最后一次写进设置的内容。
+	authMu         sync.Mutex
+	lastAuthReport string
+	// reloginMu / reloginAt 是「token 失效后自动重登」的冷却。
+	// 见 login_status.go 的 maybeAutoRelogin 与 autoReloginCooldown。
+	reloginMu sync.Mutex
+	reloginAt time.Time
+	// testLTXCatalog 让单测注入假的 LTX 目录分页（真实现要经 trawl + 过盾，用例里跑不起）。
+	// 见 ltx_catalog.go。
+	testLTXCatalog func(ctx context.Context, offset, limit int) (ltx.QueryResult, error)
 	// testEnrichers 让单测注入桩的补缺源（真实现要打外网，用例里跑不起）。
 	testEnrichers []synopsis.Enricher
 	// testDisableEnrich 让单测把「补缺失字段」这一步关掉。
@@ -251,6 +265,18 @@ type JavdbClient interface {
 	// （影片的内容分类），这个的 `type` 才是「返回什么东西」。改造前把实体名
 	// 塞进 movie_type 是那次「六个档位出来同一批影片」的根因，见 javdb/api.go。
 	SearchEntities(ctx context.Context, keyword, kind string) ([]javdb.Entity, error)
+	// —— 官网 HTML 通道（未登录时的降级，见 htmlfallback.go）——
+	//
+	// JAVDB 移动 API 从 2026-12 起所有端点都要登录，而官网页面匿名可读。
+	// 这三个方法抓的是 HTML，不是 API。
+	RankingsHTML(ctx context.Context, period, contentType string) ([]javdb.Movie, error)
+	SearchHTML(ctx context.Context, keyword string, page int) ([]javdb.Movie, error)
+	MovieMagnetsHTML(ctx context.Context, movieID string) ([]javdb.Magnet, error)
+	// ActorRankHTML 抓官网演员榜（`/rankings/actors?t=`）。空榜返回空切片 + nil。
+	ActorRankHTML(ctx context.Context, contentType string) ([]javdb.Actor, error)
+	// MovieHTML 抓官网影片详情页（`/v/<id>`），未登录时的元数据来源。
+	// 没有简介 / 关联影片 / 预览图（官网页面本来就不给，见 javdb/moviepage.go）。
+	MovieHTML(ctx context.Context, movieID string) (javdb.Movie, error)
 	// EntityPage 抓官网某实体的作品页（HTML），kind 取 javdb.Entity*。
 	//
 	// 与 ListPage 同一条路（上游 API 没有「按实体 id 取影片」的接口），
@@ -492,6 +518,18 @@ func (s *Service) retries() int {
 
 // javdbClient 返回 JAVDB 客户端，设置变化时重建。
 func (s *Service) javdbClient() (JavdbClient, error) {
+	if s.settings == nil {
+		return nil, errNotReady()
+	}
+	return s.javdbClientFor(s.settings.StringAllowEmpty(settings.KeyJavToken))
+}
+
+// javdbClientFor 按**指定的** token 构造客户端（token 登入验活用）。
+//
+// 为什么不能直接用缓存里那个：验证候选 token 时它还没写进设置，
+// 而缓存的键是按设置里的 token 算的 —— 拿缓存的客户端去验，验的永远是旧 token。
+// 这个函数**不走缓存**，每次新造一个（构造很便宜，见 ensureSiteClients 的说明）。
+func (s *Service) javdbClientFor(token string) (JavdbClient, error) {
 	if s.testJavdb != nil {
 		return s.testJavdb, nil
 	}
@@ -510,22 +548,47 @@ func (s *Service) javdbClient() (JavdbClient, error) {
 		s.proxyURL(),
 	}, "|")
 
+	// watch=false 用于「验证候选 token」的临时客户端：那串东西还没落库，
+	// 验不过不该把**库里现有**的登录状态改成失效（用户可能只是手抖贴错了东西）。
+	build := func(token string, watch bool) (*javdb.Client, error) {
+		opts := javdb.Options{
+			Username:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)),
+			Token:       token,
+			APIBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavAPIBase)),
+			SiteBase:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavSiteBase)),
+			Timeout:     s.timeout(),
+			MinInterval: time.Duration(s.settings.Int(settings.KeyJavMinIntervalMS)) * time.Millisecond,
+			Retries:     s.retries(),
+			ProxyURL:    s.proxyURL(),
+		}
+		if watch {
+			// 认证一失败就把登录状态写成失效 —— 见 javdb/auth.go 顶部。
+			opts.OnAuthError = s.noteUpstreamAuthError
+			opts.OnAuthOK = s.noteUpstreamAuthOK
+			// 官网镜像换了要知道：这条只用于提示运维去改设置里的地址。
+			opts.OnMirrorFallback = func(from, to string) {
+				s.logWarn("jav site mirror fallback", "from", from, "to", to)
+			}
+		}
+		return javdb.New(opts)
+	}
+
+	// 带的是**候选** token（与库里那份不同）时，造一个临时客户端就走。
+	if token != "" && token != s.settings.StringAllowEmpty(settings.KeyJavToken) {
+		client, err := build(token, false)
+		if err != nil {
+			return nil, upstreamErr(err)
+		}
+		return client, nil
+	}
+
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	if s.dbClient != nil && s.dbKey == key {
 		return s.dbClient, nil
 	}
 
-	client, err := javdb.New(javdb.Options{
-		Username:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)),
-		Token:       strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken)),
-		APIBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavAPIBase)),
-		SiteBase:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavSiteBase)),
-		Timeout:     s.timeout(),
-		MinInterval: time.Duration(s.settings.Int(settings.KeyJavMinIntervalMS)) * time.Millisecond,
-		Retries:     s.retries(),
-		ProxyURL:    s.proxyURL(),
-	})
+	client, err := build(token, true)
 	if err != nil {
 		return nil, upstreamErr(err)
 	}

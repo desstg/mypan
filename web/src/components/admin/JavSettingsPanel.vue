@@ -19,6 +19,8 @@ import {
   fetchJavServers,
   fetchJavSyncSchedule,
   loginJav,
+  loginJavWithToken,
+  logoutJav,
   saveJavConfig,
   syncJavAll,
   testJavConnection,
@@ -27,6 +29,7 @@ import {
   testJavServer,
 } from "@/api/jav";
 import { useAccountsStore } from "@/stores/accounts";
+import { useConfirm } from "@/composables/useConfirm";
 import { useSettingsPageDirty } from "@/composables/useSettingsPageDirty";
 import { bindSettingsPanelExpose } from "@/composables/useSettingsForm";
 import { toast } from "@/composables/useToast";
@@ -43,6 +46,7 @@ import type { JavConfig, JavServer, JavLibraryStats } from "@/types/jav";
 const emit = defineEmits<{ changed: [] }>();
 
 const accountsStore = useAccountsStore();
+const { showConfirm } = useConfirm();
 const pickerOpen = ref(false);
 
 /** 默认推送目标的展示串：账号名 + 目录。 */
@@ -76,6 +80,10 @@ const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
 const loggingIn = ref(false);
+/** tokenLoggingIn 是「用 Token 登录」的进行中状态（会真打一次 Top250，慢一点）。 */
+const tokenLoggingIn = ref(false);
+/** loggingOut 是「退出登录」的进行中状态。 */
+const loggingOut = ref(false);
 /** testingLtx 是 LTX 那一档「测试连接」的进行中状态（握手 + 取一次目录）。 */
 const testingLtx = ref(false);
 const loaded = ref(false);
@@ -316,6 +324,59 @@ function revert() {
 
 // —— 登录与探活 ——
 
+/**
+ * 登录状态的展示。
+ *
+ * 判据是 `login_status`（后端跟着**真实请求**更新），**不是 has_token** ——
+ * 老版本用「有没有 token」冒充「登录正不正常」，于是 token 被上游作废之后
+ * 界面照旧写着「正常」，用户点开 Top250 却是一片空白，也看不出原因。
+ */
+const loginStatusText = computed(() => {
+  const cfg = config.value;
+  if (!cfg) return "未知";
+  if (cfg.login_status_text) return cfg.login_status_text;
+  return cfg.has_token ? "已配置" : "未配置";
+});
+
+const loginStatusClass = computed(() => {
+  switch (config.value?.login_status) {
+    case "ok":
+      return "jav-pill--active";
+    case "invalid":
+    case "banned":
+    case "error":
+      return "jav-pill--danger";
+    case "unverified":
+      return "jav-pill--warn";
+    default:
+      return "jav-pill--completed";
+  }
+});
+
+/** 状态行的说明文字：告诉用户**下一步该做什么**，而不是重复一遍状态。 */
+const loginStatusHelp = computed(() => {
+  const cfg = config.value;
+  if (!cfg) return "";
+  const checked = cfg.login_checked_at?.slice(0, 16).replace("T", " ");
+  const last = cfg.last_login_at?.slice(0, 16).replace("T", " ");
+  switch (cfg.login_status) {
+    case "ok":
+      return checked
+        ? `最近一次校验：${checked}。Top250 可读。`
+        : `上次登录：${last || "未知"}。`;
+    case "unverified":
+      return "token 存下来了，但还没被真正验证过（可能是网络/节点问题）。点「测试连接」再验一次。";
+    case "invalid":
+      return "token 已经失效（上游拒绝）。重新登录，或在上面的「Token 登录」换一串新的。";
+    case "banned":
+      return "账号被上游封禁了，重新登录也没用。请换一个账号，或用别的账号的 token 登录。";
+    case "error":
+      return "上次登录失败（密码错误等）。改好账号密码后重新点「登录」。";
+    default:
+      return "还没有登录。填账号密码登录，或在上面的「Token 登录」粘贴一串 token。";
+  }
+});
+
 async function doLogin() {
   loggingIn.value = true;
   try {
@@ -330,6 +391,77 @@ async function doLogin() {
   }
 }
 
+/**
+ * 第二种登录方式：粘贴 token。
+ *
+ * 与上面的账号密码登录**并存**，不是替代。账号被上游风控封掉之后账号密码
+ * 这条路直接死掉，而 token 是独立签发的 —— 换个账号换串 token 就能继续用。
+ *
+ * 后端会拿它真打一次 Top250 才回成功，所以这里的提示只有三种：
+ * 验过了 / 存了但没验成（网络）/ 被拒绝了（token 废了或封号）。
+ */
+async function doTokenLogin() {
+  const token = draft.token.trim();
+  if (!token) {
+    toast.error("请先粘贴 token");
+    return;
+  }
+  tokenLoggingIn.value = true;
+  try {
+    const res = await loginJavWithToken(token);
+    if (res.verified) {
+      toast.success(
+        `Token 登录成功${res.username ? `（${res.username}）` : ""}（${res.masked}）`,
+      );
+    } else {
+      // 存下来了但没验成：必须说清楚，否则又是「界面说成功、功能用不了」。
+      toast.error(res.message || "Token 已保存，但这次没能验证");
+    }
+    draft.token = "";
+    await load();
+    emit("changed");
+  } catch (err) {
+    toast.error(getApiErrorMessage(err, "Token 登录失败"));
+  } finally {
+    tokenLoggingIn.value = false;
+  }
+}
+
+/**
+ * 退出登录：清掉 token 与密码。
+ *
+ * 用户的原话是「有时用户不想登入了，防止封号」—— 所以这一下要真的把凭据删掉，
+ * 而不只是把界面上的状态改一改：只要库里留着 token，后台那些自动请求
+ * （订阅检查、磁链补扫、详情补缺）就还在带着登录身份打上游。
+ */
+async function doLogout() {
+  try {
+    await showConfirm({
+      title: "退出登录",
+      message:
+        "将清掉已保存的 JAVDB token 与密码。之后榜单、搜索、磁链、刮削仍可用（改走官网页面），但 TOP250 与「按演员/片商搜索」需要重新登录。",
+      icon: "warning",
+      confirmText: "退出登录",
+      danger: true,
+    });
+  } catch {
+    return;
+  }
+  loggingOut.value = true;
+  try {
+    await logoutJav();
+    toast.success("已退出登录，凭据已清除");
+    draft.password = "";
+    draft.token = "";
+    await load();
+    emit("changed");
+  } catch (err) {
+    toast.error(getApiErrorMessage(err, "退出登录失败"));
+  } finally {
+    loggingOut.value = false;
+  }
+}
+
 async function doTest() {
   testing.value = true;
   try {
@@ -341,7 +473,10 @@ async function doTest() {
     // 两边分开报：一个通一个不通很常见（比如 JAVDB 节点被墙、JAVBUS 还活着），
     // 合并成一句「连接失败」会让人不知道该修哪一边。
     toast[ok ? "success" : "error"](parts.join(" ｜ "));
-    if (res.logged_in) await load();
+    // 无论成败都重取一次：这次探活可能刚把「登录状态」写成失效/正常，
+    // 界面得跟上 —— 不然用户点完测试，状态胶囊还停在旧值上。
+    await load();
+    emit("changed");
   } catch (err) {
     toast.error(getApiErrorMessage(err, "测试失败"));
   } finally {
@@ -643,12 +778,12 @@ onMounted(async () => {
               <SettingsRowLabel
                 label="账号 / 密码"
                 help-title="账号 / 密码"
-                help-text="Top250 与演员榜需要登录。填好后点「登录」换 token，之后不用再填密码。"
+                help-text="Top250 需要登录。填好后点「登录」换 token，之后不用再填密码。账号框填用户名或邮箱都行。"
               />
             </template>
             <template #control>
               <div style="display: flex; gap: 8px; flex-wrap: wrap">
-              <AppInput v-model="draft.username" placeholder="账号" style="width: 150px" />
+              <AppInput v-model="draft.username" placeholder="账号或邮箱" style="width: 150px" />
               <AppInput v-model="draft.password" type="password" placeholder="密码" style="width: 150px" />
               <AppButton size="sm" :disabled="loggingIn" @click="doLogin">
                 {{ loggingIn ? "登录中…" : "登录" }}
@@ -657,24 +792,66 @@ onMounted(async () => {
             </template>
           </SettingsRow>
 
+          <!-- 第二种登录方式：粘贴 token。
+               账号密码这条路被封掉之后的退路 —— token 是独立签发的，
+               换个账号换串 token 就能继续用，不必把密码交出来。
+               与上面那条**并存**，不是替代。 -->
+          <SettingsRow>
+            <template #info>
+              <SettingsRowLabel
+                label="Token 登录"
+                help-title="用 Token 登录"
+                help-text="直接粘贴 JAVDB 的 token（形如 xxx.yyy.zzz，即请求头 authorization: Bearer 后面那一串）。会先真打一次 Top250 验证再保存，验不过不会覆盖现有的 token。"
+              />
+            </template>
+            <template #control>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                <AppInput
+                  v-model="draft.token"
+                  type="password"
+                  :placeholder="config?.has_token ? '已配置（留空不修改）' : '粘贴 token'"
+                  style="width: 260px"
+                />
+                <AppButton
+                  size="sm"
+                  :disabled="tokenLoggingIn || !draft.token.trim()"
+                  @click="doTokenLogin"
+                >
+                  {{ tokenLoggingIn ? "验证中…" : "用 Token 登录" }}
+                </AppButton>
+              </div>
+            </template>
+          </SettingsRow>
+
           <SettingsRow>
             <template #info>
               <SettingsRowLabel
                 label="登录状态"
-                :help-text="
-                  config?.has_token
-                    ? `已配置 token，上次登录 ${config?.last_login_at?.slice(0, 16).replace('T', ' ') || '未知'}`
-                    : '还没有 token，Top250 与演员榜不可用'
-                "
+                :help-text="loginStatusHelp"
               />
             </template>
             <template #control>
-              <span
-              class="jav-pill"
-              :class="config?.login_status === 'ok' ? 'jav-pill--active' : 'jav-pill--completed'"
-            >
-              {{ config?.login_status === "ok" ? "正常" : config?.has_token ? "已配置" : "未配置" }}
-            </span>
+              <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                <span class="jav-pill" :class="loginStatusClass">
+                  {{ loginStatusText }}
+                </span>
+                <span
+                  v-if="config?.login_message"
+                  class="jav-login__message"
+                  :title="config.login_message"
+                >{{ config.login_message }}</span>
+                <!-- 退出登录：清掉 token 与密码。放在状态旁边，因为用户想看的是
+                     「我现在是登着的吗、怎么退出来」，而不是去账号密码那一行找。 -->
+                <AppButton
+                  v-if="config?.has_token || config?.has_password"
+                  size="sm"
+                  variant="ghost"
+                  :disabled="loggingOut"
+                  @click="doLogout"
+                >
+                  {{ loggingOut ? "退出中…" : "退出登录" }}
+                </AppButton>
+              </div>
             </template>
           </SettingsRow>
 

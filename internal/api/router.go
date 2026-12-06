@@ -548,10 +548,20 @@ func NewRouter(d Deps) http.Handler {
 				r.Get("/config", h.getJavConfig)
 				r.Put("/config", h.updateJavConfig)
 				r.Post("/config/login", h.loginJav)
+				// 第二种登录方式：直接贴 token（账号密码被封时的退路，见
+				// jav/login_status.go 的 LoginWithToken）。与上面那条并列，
+				// **不替代**它 —— 用户要求两种都留着。
+				r.Post("/config/login-token", h.loginJavToken)
+				// 退出登录：清掉 token 与密码。用户的诉求是「不想登了就退出来，
+				// 少一个被上游风控盯上的理由」—— 清完之后后台那些请求也不再带登录身份。
+				r.Post("/config/logout", h.logoutJav)
 				r.Post("/config/test-connection", h.testJavConnection)
 				// LTX 资源库单独一个测试端点：它走 FlareSolverr + 自建加密协议，
 				// 失败原因与 JAVDB 那条完全不是一回事。
 				r.Post("/config/test-ltx", h.testJavLTX)
+				// 手动跑一页「LTX 目录 → 入库」。后台那条循环自己会跑，这个只是
+				// 给「刚配好想立刻验一下」用的，一次一页、不自动轮询。
+				r.Post("/ltx/catalog-step", h.ltxCatalogStep)
 				r.Post("/config/nodes/test", h.testJavNodes)
 
 				// 图片代理。上游封面是 XOR 混淆的、Content-Type 也是 octet-stream，

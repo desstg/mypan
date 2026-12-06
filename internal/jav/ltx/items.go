@@ -24,8 +24,8 @@ package ltx
 import (
 	"context"
 	"encoding/json"
-	"net/url"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,7 +146,7 @@ func (c *Client) QueryCodes(ctx context.Context, codes []string) (QueryResult, e
 		Body  string          `json:"body"`
 		Data  json.RawMessage `json:"data"`
 	}
-		if err := c.trawl.evalJSON(script, &out); err != nil {
+	if err := c.trawl.evalJSON(script, &out); err != nil {
 		return QueryResult{}, err
 	}
 	if !out.OK {
@@ -290,7 +290,10 @@ func (c *Client) Items(ctx context.Context, offset, limit int) (QueryResult, err
 	// （reason=cryptoSession），而 428 的 content-type 也是 application/json，
 	// 于是被当成正常响应解析出空 items，`total` 恒为 0。
 	// 界面上就是「连通成功，目录 0 部」—— 看着像这一站没东西。
+	// 用拼接而不是 Sprintf：这段 JS 里全是 `%`（`%4`、`s.length % 4`），
+	// 过一遍格式化会把它们当成动词啃掉，报错还落在浏览器里（"expected expression"）。
 	script := `(async () => {
+  const OFFSET = ` + strconv.Itoa(offset) + `; const LIMIT = ` + strconv.Itoa(limit) + `;
   const b64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
   const ub64u = (s) => { const t = atob(s.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4 - s.length % 4) % 4)); const n = new Uint8Array(t.length); for (let i=0;i<t.length;i++) n[i]=t.charCodeAt(i); return n; };
   const MS = "ltx-api-response-v1"; const enc = new TextEncoder();
@@ -302,7 +305,8 @@ func (c *Client) Items(ctx context.Context, offset, limit int) (QueryResult, err
     if (!sres.ok) return JSON.stringify({ ok:false, stage:"session", status:sres.status, body:(await sres.text()).slice(0,200) });
     const s = await sres.json();
     const rid = b64u(crypto.getRandomValues(new Uint8Array(16)).buffer);
-    const r = await fetch("/api/items", { credentials:"include",
+    const ITEMS_PATH = "/api/items?offset=" + OFFSET + "&limit=" + LIMIT;
+    const r = await fetch(ITEMS_PATH, { credentials:"include",
       headers:{ "Accept":"application/json", "X-LTX-Session": s.sid, "X-LTX-Request": rid } });
     const ct = (r.headers.get("content-type")||"").toLowerCase();
     if (!ct.includes("vnd.ltx.encrypted")) {
@@ -314,7 +318,7 @@ func (c *Client) Items(ctx context.Context, offset, limit int) (QueryResult, err
     const hkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
     const aes = await crypto.subtle.deriveKey({ name:"HKDF", hash:"SHA-256", salt: ub64u(s.salt), info: enc.encode(MS + ":" + s.sid) }, hkdf, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
     const env = await r.json();
-    const aad = enc.encode(JSON.stringify([MS, env.sid, env.rid, "GET", "/api/items", r.status, env.encoding]));
+    const aad = enc.encode(JSON.stringify([MS, env.sid, env.rid, "GET", ITEMS_PATH, r.status, env.encoding]));
     let bytes = await crypto.subtle.decrypt({ name:"AES-GCM", iv: ub64u(env.iv), additionalData: aad }, aes, ub64u(env.body));
     if (env.encoding === "gzip") bytes = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
     return JSON.stringify({ ok:true, data: JSON.parse(new TextDecoder().decode(bytes)) });
@@ -322,12 +326,12 @@ func (c *Client) Items(ctx context.Context, offset, limit int) (QueryResult, err
 })()`
 
 	var out struct {
-		OK   bool            `json:"ok"`
-		Data json.RawMessage `json:"data"`
-		Body string          `json:"body"`
-		Stage string         `json:"stage"`
+		OK    bool            `json:"ok"`
+		Data  json.RawMessage `json:"data"`
+		Body  string          `json:"body"`
+		Stage string          `json:"stage"`
 	}
-		if err := c.trawl.evalJSON(script, &out); err != nil {
+	if err := c.trawl.evalJSON(script, &out); err != nil {
 		return QueryResult{}, err
 	}
 	if !out.OK {
@@ -454,7 +458,3 @@ func NameOf(uri string) string {
 	}
 	return ""
 }
-
-
-
-

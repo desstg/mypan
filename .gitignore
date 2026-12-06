@@ -64,3 +64,6 @@ drivers/115/
 /nima_*.txt
 /corner-*.jpg
 /probe_ingest.sh
+
+# 本地排查脚本（临时，不入库）
+.probe/

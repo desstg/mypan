@@ -240,6 +240,14 @@ func javMovieConds(f domain.JavMovieFilter) ([]string, []any) {
 		conds = append(conds, `EXISTS (SELECT 1 FROM json_each(jav_movies.tags_json) je WHERE je.value = ?)`)
 		params = append(params, tag)
 	}
+	if f.LTXOnly {
+		// has_ltx：这部片**有没有拿到过 LTX 链接**（两个来源都算，见迁移 0060）。
+		//
+		// 早先这里写的是 `EXISTS (... jav_magnets.source='ltx')`，那只覆盖了
+		// 「LTX 资源库拉回来的」；磁力/评论区里标了 LTX 的链接根本不在那张表里
+		// （评论区是每次打开详情页现场解析的），于是那个 tab 会漏掉一大片。
+		conds = append(conds, `has_ltx = 1`)
+	}
 	if f.NumberOnly && strings.TrimSpace(f.NumberExact) != "" {
 		conds = append(conds, `number = ? COLLATE NOCASE`)
 		params = append(params, strings.TrimSpace(f.NumberExact))
@@ -1030,6 +1038,23 @@ SELECT id FROM jav_movies
 // MarkLTXChecked 记下这批影片「刚查过 LTX」。
 //
 // 批量 UPDATE，一条 SQL 搞定 —— 单条刷 20 次在 NAS 的慢盘上会明显拖时间。
+// MarkHasLTX 把一部片标成「拿到过 LTX 链接」。
+//
+// 幂等：`WHERE has_ltx = 0` 让重复调用几乎不写库（SQLite 里这一条是索引查找）。
+// 写入点见 domain.JavMovieRepository.MarkHasLTX 的注释。
+func (r *javMovieRepo) MarkHasLTX(ctx context.Context, movieID string) error {
+	id := strings.TrimSpace(movieID)
+	if id == "" {
+		return nil
+	}
+	_, err := r.db.write.ExecContext(ctx,
+		`UPDATE jav_movies SET has_ltx = 1 WHERE id = ? AND has_ltx = 0`, id)
+	if err != nil {
+		return wrapDB(err)
+	}
+	return nil
+}
+
 func (r *javMovieRepo) MarkLTXChecked(ctx context.Context, movieIDs []string) error {
 	if len(movieIDs) == 0 {
 		return nil
@@ -1303,4 +1328,3 @@ func maxInt(a, b int) int {
 	}
 	return b
 }
-

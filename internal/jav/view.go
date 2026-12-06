@@ -80,10 +80,10 @@ type MagnetView struct {
 	// 详情页据此把磁链 tab 里的 LTX 项**挪去「LTX 链接」那一档**（2026-12-01
 	// 用户要求）：两个 tab 摆的是同一种东西，「是不是 LTX」不该取决于它从
 	// 哪个站抓来。判据与订阅挑选同源（quality.LTXMarked），前端不重算。
-	LTX         bool   `json:"ltx"`
-	SourceLabel string `json:"source_label"`
-	CodecLabel      string `json:"codec_label"`
-	TrackerCount    int    `json:"tracker_count"`
+	LTX          bool   `json:"ltx"`
+	SourceLabel  string `json:"source_label"`
+	CodecLabel   string `json:"codec_label"`
+	TrackerCount int    `json:"tracker_count"`
 	// Pushed 说的是**这一颗**已经推送到网盘并下载完成。
 	//
 	// 它曾经是「这部影片推成功过没有」—— 于是几十颗磁链会一起标上「已推送」，
@@ -219,6 +219,11 @@ const (
 const (
 	SourceUpstream = "upstream"
 	SourceLocal    = "local"
+	// SourceSite 表示这批结果来自**官网 HTML 页面**（未登录时的降级通道）。
+	//
+	// 与 upstream 分开报：它是「官网一页 20/60 条，看不到全站」，
+	// 用户据此知道为什么翻到后面就没有了，而不是以为这站上只有这些片。
+	SourceSite = "site"
 )
 
 // ————————————————————— 转换 —————————————————————
@@ -275,11 +280,11 @@ func toMagnetView(m *domain.JavMagnet, push MagnetPushState) MagnetView {
 		//
 		// 详情页据此把带 LTX 的**从磁链 tab 挪去「LTX 链接」**：
 		// 「是不是 LTX」不该取决于它从哪个站抓来（2026-12-01 用户要求）。
-		LTX:         quality.LTXMarked(m.Magnet, m.Name, m.CommentText, false),
-		SourceLabel: quality.SourceLabel(tags.Source),
-		CodecLabel:      quality.CodecLabel(tags.Codec),
-		TrackerCount:    quality.TrackerCount(m.Magnet),
-		Pushed:          push.Pushed,
+		LTX:          quality.LTXMarked(m.Magnet, m.Name, m.CommentText, false),
+		SourceLabel:  quality.SourceLabel(tags.Source),
+		CodecLabel:   quality.CodecLabel(tags.Codec),
+		TrackerCount: quality.TrackerCount(m.Magnet),
+		Pushed:       push.Pushed,
 		// 同一颗可能同时命中两条记录 —— 订阅推成功了、之后又在详情页手动推一次，
 		// 两条走的幂等键不同（一个是 sub:<id>，一个是 sub:0），各留一条记录。
 		// 那种情况下它当然是「已推送」。在这一层归一，接口就不会输出矛盾状态：

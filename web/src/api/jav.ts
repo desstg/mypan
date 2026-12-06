@@ -62,6 +62,39 @@ export function loginJav(username: string, password: string) {
   });
 }
 
+/** 「用 Token 登录」的结果。`verified=false` 说明存下来了但这次没验成。 */
+export interface JavTokenLoginResult {
+  ok: boolean;
+  verified: boolean;
+  masked: string;
+  username?: string;
+  user_id?: number;
+  message?: string;
+  status: string;
+  latency_ms: number;
+}
+
+/**
+ * 第二种登录方式：粘贴 token（`authorization: Bearer …` 里的那一串）。
+ *
+ * 后端会拿它真打一次 Top250（唯一必须登录的接口）才回成功 —— 不是「格式对就算」。
+ * 账号密码登录被封掉之后，这条路仍然可用：token 是独立签发的。
+ */
+export function loginJavWithToken(token: string) {
+  return http.post<JavTokenLoginResult>(`${BASE}/config/login-token`, { token });
+}
+
+/**
+ * 退出登录：清掉 token 与密码。
+ *
+ * 「不想登了」是真实需求：只要库里留着 token，后台的订阅检查 / 磁链补扫 /
+ * 详情补缺就会一直带着登录身份打上游，而用户在界面上看不见、也关不掉。
+ * 清完之后每个请求都不再带 authorization，榜单/搜索/磁链/刮削自动改走官网页面。
+ */
+export function logoutJav() {
+  return http.post<JavConfig>(`${BASE}/config/logout`, {});
+}
+
 export function testJavConnection() {
   return http.post<JavTestConnectionResult>(`${BASE}/config/test-connection`, {});
 }
@@ -145,6 +178,8 @@ export function fetchJavLocalMovies(params: {
   dir?: string;
   page?: number;
   page_size?: number;
+  /** 传 true 只列「有 LTX 链接的影片」（影库旁边那个 LTX tab 用）。 */
+  ltx?: string;
 }) {
   return http.get<JavListResult>(`${BASE}/movies${q(params)}`);
 }
@@ -636,3 +671,4 @@ export function javImageURL(raw: string | undefined | null): string {
   if (url.startsWith("/api/") || url.startsWith("data:")) return url;
   return `/api/jav/image?url=${encodeURIComponent(url)}`;
 }
+

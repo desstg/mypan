@@ -307,6 +307,7 @@ func dateOnly(ts string) string {
 // 「磁链表 + 本地评论」取候选，于是：
 //   - 「LTX 优先」挑不到它们（评论里未必有人贴过同一颗）；
 //   - 「仅 LTX」经常整轮空转（评论里那几条早推完了）。
+//
 // 用户把 LTX 链接单独做成一档之后，订阅这条链路必须也看见它，
 // 否则「仅 LTX」等于只认评论区 —— 与它字面意思不符。
 //
@@ -685,6 +686,23 @@ func (s *Service) commentMagnets(ctx context.Context, mv *domain.JavMovie, ltxOn
 			out = append(out, mg)
 		}
 	}
+	// 顺手把「这部片有 LTX 链接」标进库（列 has_ltx）。
+	//
+	// 评论区这条来源**不落 jav_magnets**（那是磁链表，混进去会串档，见上面 620 行
+	// 那段注释），所以它的 LTX 结论只存在于这次计算里。列表页那个 LTX tab 要按
+	// 「有没有 LTX」筛，就必须在这里沉淀一次 —— 否则只有打开过详情页的人才能
+	// 在那个 tab 里看到它，而且重启之后连这个痕迹都没有。
+	//
+	// 判据与下面 ltxOnly 那段**同一个函数、同样入参**：不能出现「标记说它有、
+	// 打开却说没有」这种自相矛盾。
+	for _, mg := range out {
+		if quality.LTXMarked(mg.Magnet, mg.Name, mg.CommentText, true) {
+			if err := s.movies.MarkHasLTX(ctx, mv.ID); err != nil {
+				s.logWarn("jav mark has_ltx (comment) failed", "movie", mv.ID, "err", err)
+			}
+			break
+		}
+	}
 	if !ltxOnly {
 		return out
 	}
@@ -723,4 +741,3 @@ func joinCommentBodies(a, b string) string {
 	}
 	return a + " " + b
 }
-

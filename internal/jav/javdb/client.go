@@ -74,6 +74,22 @@ type Options struct {
 	MinInterval time.Duration
 	Retries     int
 	ProxyURL    string
+	// OnAuthError 在**任何一次**请求被上游判定为身份问题（token 失效 / 账号被封）
+	// 时被调用一次。传 nil 表示不关心。
+	//
+	// 存在的理由：认证失败在 JAVDB 是 HTTP 200 + `success:0`，客户端自己只会把
+	// 它当普通错误返回给调用方；而「登录状态已经失效」这件事必须落到设置里，
+	// 否则设置页会一直显示「正常」—— 见 auth.go 顶部的说明。
+	// 回调应尽快返回（内部实现是异步写库 + 去重），不要在回调里同步发请求。
+	OnAuthError func(err error)
+	// OnAuthOK 在「需要 token 的接口成功」时被调用，用来把状态翻回正常。
+	// 与 OnAuthError 成对：token 换了、账号解封了，界面得能自己好回去。
+	OnAuthOK func()
+	// OnMirrorFallback 在「官网镜像换了、靠同族候选才抓到数据」时被调用一次。
+	//
+	// 用途只有一个：提醒人去把设置里的官网地址改成能用的那个，
+	// 否则之后每次请求都要先打一次废地址。传 nil 表示只兜底、不通知。
+	OnMirrorFallback func(from, to string)
 }
 
 // Client 是 JAVDB 客户端。可安全并发使用。
@@ -87,16 +103,29 @@ type Client struct {
 	hasProxy    bool
 	minInterval time.Duration
 	retries     int
+	// onAuthError 见 Options.OnAuthError。
+	onAuthError func(error)
+	// onAuthOK 见 Options.OnAuthOK。
+	onAuthOK func()
+	// onMirrorFallback 见 Options.OnMirrorFallback。
+	onMirrorFallback func(from, to string)
 
 	mu      sync.Mutex
 	token   string
 	lastReq time.Time
 	now     func() time.Time // 测试注入口，生产环境恒为 time.Now
+	// authNotified 记上一次已经上报过的认证错误内容，用来去重：一个失效 token
+	// 会让每一个请求都报同一条错，不去重就是几百次写库。
+	authNotified string
 
 	// 清单页缓存（见 listpage.go）。单独一把锁：它只在读写 map 时持有，
 	// 抓取期间不持锁 —— 不然一次慢请求会把所有调用方都堵在 mu 上。
 	cacheMu   sync.Mutex
 	listCache map[string]listPageEntry
+
+	// mirrorMu / mirrorWarned 是「镜像兜底」日志的去重表（见 htmlpages.go）。
+	mirrorMu     sync.Mutex
+	mirrorWarned map[string]struct{}
 }
 
 // New 构造客户端。
@@ -172,16 +201,66 @@ func New(opts Options) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		minInterval: opts.MinInterval,
-		retries:     max(opts.Retries, 1),
-		hasProxy:    strings.TrimSpace(opts.ProxyURL) != "",
-		token:       strings.TrimSpace(opts.Token),
-		now:         time.Now,
+		minInterval:      opts.MinInterval,
+		retries:          max(opts.Retries, 1),
+		hasProxy:         strings.TrimSpace(opts.ProxyURL) != "",
+		token:            NormalizeToken(opts.Token),
+		onAuthError:      opts.OnAuthError,
+		onAuthOK:         opts.OnAuthOK,
+		onMirrorFallback: opts.OnMirrorFallback,
+		now:              time.Now,
 	}, nil
 }
 
 // SetNow 注入时间源，仅供测试使用。
 func (c *Client) SetNow(now func() time.Time) { c.now = now }
+
+// SetToken 换掉当前 token（token 登入用：先建一个带候选 token 的客户端验活，
+// 验过之后再落库，避免「先存了错的 token，再也没人去纠正」）。
+func (c *Client) SetToken(token string) {
+	c.mu.Lock()
+	c.token = NormalizeToken(token)
+	c.authNotified = ""
+	c.mu.Unlock()
+}
+
+// reportAuthError 把身份类错误上报给上层（同一内容只报一次）。
+//
+// 去重键取 action + message：一个失效 token 会让每一个请求都回同一条错，
+// 不去重的话设置表会被同一个状态反复覆盖（实测 15 分钟 420 次写库的那次
+// 是因为日志，这里是同一个坑）。
+func (c *Client) reportAuthError(err error) {
+	if c.onAuthError == nil {
+		return
+	}
+	action := AuthAction(err)
+	if action == "" {
+		return
+	}
+	key := action + "|" + err.Error()
+	c.mu.Lock()
+	if c.authNotified == key {
+		c.mu.Unlock()
+		return
+	}
+	c.authNotified = key
+	c.mu.Unlock()
+	c.onAuthError(err)
+}
+
+// reportAuthOK 清掉「已上报」的记号，让下一次失效还能再报。
+//
+// 由带 token 的接口在**成功**时调用：token 换对了、或者账号被解封了，
+// 状态就该重新变成正常 —— 否则界面会一直停在「已失效」。
+func (c *Client) reportAuthOK() {
+	c.mu.Lock()
+	changed := c.authNotified != ""
+	c.authNotified = ""
+	c.mu.Unlock()
+	if changed && c.onAuthOK != nil {
+		c.onAuthOK()
+	}
+}
 
 // Token 返回当前 token（登录后会更新）。
 func (c *Client) Token() string {
@@ -216,6 +295,9 @@ func (c *Client) Signature() string {
 type APIError struct {
 	Status  int
 	Message string
+	// Action 是上游 body 里的 `action` 字段（如 JWTVerificationError / BannedUser）。
+	// 认证失败在 JAVDB 是 **HTTP 200**，只能靠它区分「成功」与「身份失效」。
+	Action string
 }
 
 func (e *APIError) Error() string {
@@ -330,13 +412,16 @@ func (c *Client) doOnce(hc *http.Client, req *http.Request) (json.RawMessage, in
 
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if resp.StatusCode != http.StatusOK {
-		// 出错时上游也会返回 JSON（带 message），尽量把它读出来 ——
+		// 出错时上游也会返回 JSON（带 message / action），尽量把它读出来 ——
 		// 「密码错误」比「HTTP 400」有用得多。
 		var envelope struct {
 			Message string `json:"message"`
+			Action  string `json:"action"`
 		}
 		_ = json.Unmarshal(data, &envelope)
-		return nil, resp.StatusCode, &APIError{Status: resp.StatusCode, Message: envelope.Message}
+		err := &APIError{Status: resp.StatusCode, Message: envelope.Message, Action: envelope.Action}
+		c.reportAuthError(err)
+		return nil, resp.StatusCode, err
 	}
 	if readErr != nil {
 		return nil, resp.StatusCode, readErr
@@ -374,6 +459,7 @@ func (c *Client) throttle(ctx context.Context) error {
 type envelope struct {
 	Success int             `json:"success"`
 	Message string          `json:"message"`
+	Action  string          `json:"action"`
 	Data    json.RawMessage `json:"data"`
 }
 
@@ -390,7 +476,11 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, out an
 	// success 为 0 且带 message 时按错误处理；有些接口不带 success 字段，
 	// 所以只在明确为 0 且确实有 message 时才报错。
 	if env.Success == 0 && env.Message != "" {
-		return &APIError{Message: env.Message}
+		err := &APIError{Message: env.Message, Action: env.Action}
+		// **认证失败就藏在这一支里**：HTTP 200 + success:0 + action。
+		// 不在这里上报，上层就永远不知道 token 已经废了。
+		c.reportAuthError(err)
+		return err
 	}
 	if out == nil || len(env.Data) == 0 {
 		return nil

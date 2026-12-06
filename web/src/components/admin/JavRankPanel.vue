@@ -80,6 +80,13 @@ const topTypeOptions = computed(() => javTopTypeOptions());
 /** 服务端报的总条数。整榜 60 / Top250 的 250 / 演员数。 */
 const total = ref(0);
 
+/**
+ * 降级说明（未登录时榜单取自官网页面）。
+ *
+ * 只在服务端给了 notice 时非空：登录后走 API，这条恒为空，界面无感。
+ */
+const notice = ref("");
+
 /** 条数胶囊显示的数字。Top250 就是 250（源站固定榜单），其余按服务端报的来。 */
 const count = computed(() => {
   if (kind.value === "top250") return total.value || 250;
@@ -145,6 +152,9 @@ async function load(append = false) {
       actors.value = res.actors ?? [];
     }
     total.value = res.total ?? 0;
+    // 未登录时榜单来自官网页面：服务端会带一句说明，界面必须显示出来 ——
+    // 否则「这一档只有一页」看起来就像上游少了内容。
+    notice.value = res.notice ?? "";
     page.value = target;
   } catch (err) {
     // 追加失败保持已有内容：滚到一半一次请求失败，不该把看过的一屏清空。
@@ -346,6 +356,9 @@ onBeforeUnmount(() => {
          回调；而切 tab 会让分支重渲染。所以它留在这层。
          没有文案时（演员榜不分页、出错、首屏还没回来）用 --idle 把高度收掉，
          免得底部留一条空白。 -->
+    <!-- 未登录降级说明：榜单来自官网页面，只有一页。 -->
+    <p v-if="notice" class="jav-rank-notice">{{ notice }}</p>
+
     <div
       ref="sentinel"
       class="jav-loadmore"

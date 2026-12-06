@@ -30,12 +30,23 @@ type ConfigView struct {
 	// 密码与 token **从不回传**，只报「配没配过」。回传了就会有一个必然发生的
 	// 事故：前端把掩码当成用户改动回写，一保存就把字面量 ****** 写进库 ——
 	// 与 settings/registry.go 的 secretSpec 那段警告是同一件事。
-	Username     string `json:"username"`
-	HasPassword  bool   `json:"has_password"`
-	HasToken     bool   `json:"has_token"`
-	LoginStatus  string `json:"login_status"`
+	Username    string `json:"username"`
+	HasPassword bool   `json:"has_password"`
+	HasToken    bool   `json:"has_token"`
+	// LoginStatus 是**真实**的登录状态，取值见 login_status.go：
+	// ok / unverified / invalid / banned / error / unknown。
+	//
+	// 它不再只由「登录成功那一刻」决定：之后任何一次请求被上游拒绝（token 被作废、
+	// 账号被封）都会把它改掉。用 has_token 当状态判据是上一版的老毛病 ——
+	// 「有 token」和「token 还能用」是两件事。
+	LoginStatus string `json:"login_status"`
+	// LoginStatusText 是上面那个状态的中文说法，供界面直接显示。
+	LoginStatusText string `json:"login_status_text"`
+	// LoginMessage 是上游原话（如「帳號已被禁用：…」），不是空话术。
 	LoginMessage string `json:"login_message"`
 	LastLoginAt  string `json:"last_login_at"`
+	// LoginCheckedAt 是最近一次**真实校验**的时刻（成功或失败都会刷新）。
+	LoginCheckedAt string `json:"login_checked_at"`
 
 	// —— 网络 ——
 	APIBase    string `json:"api_base"`
@@ -59,7 +70,7 @@ type ConfigView struct {
 	LTXHasCode  bool   `json:"ltx_has_sync_code"`
 	LTXTrawlURL string `json:"ltx_trawl_url"`
 	LTXReady    bool   `json:"ltx_ready"`
-	UseProxy bool   `json:"use_proxy"`
+	UseProxy    bool   `json:"use_proxy"`
 	// ProxyReady 是「用户自己配了代理并且开着」，仅供界面回显开关状态。
 	ProxyReady bool `json:"proxy_ready"`
 	// EffectiveProxy 是**实际会走的那条路**，用来消除一个必然会出现的困惑：
@@ -149,14 +160,14 @@ type ConfigInput struct {
 	Password string `json:"password"`
 	Token    string `json:"token"`
 
-	APIBase       string `json:"api_base"`
-	JavbusBase    string `json:"javbus_base"`
-	SiteBase      string `json:"site_base"`
+	APIBase    string `json:"api_base"`
+	JavbusBase string `json:"javbus_base"`
+	SiteBase   string `json:"site_base"`
 	// LTXBase / LTXSyncCode / LTXTrawlURL 是 LTX 资源库那一档。
 	// LTXSyncCode 空串 = 不修改（与 password/token 同一约定）。
-	LTXBase     string `json:"ltx_base"`
-	LTXSyncCode string `json:"ltx_sync_code"`
-	LTXTrawlURL string `json:"ltx_trawl_url"`
+	LTXBase       string `json:"ltx_base"`
+	LTXSyncCode   string `json:"ltx_sync_code"`
+	LTXTrawlURL   string `json:"ltx_trawl_url"`
 	UseProxy      bool   `json:"use_proxy"`
 	MinIntervalMS *int   `json:"min_interval_ms"`
 	RequestGapMS  *int   `json:"request_gap_ms"`
@@ -222,26 +233,43 @@ func (s *Service) Config(ctx context.Context) (ConfigView, error) {
 		return ConfigView{}, errNotReady()
 	}
 
-	view := ConfigView{
-		Enabled:     s.Enabled(),
-		Username:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)),
-		HasPassword: strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavPassword)) != "",
-		HasToken:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken)) != "",
-		LoginStatus: strings.TrimSpace(s.settings.String(settings.KeyJavLoginStatus)),
-		LoginMessage: strings.TrimSpace(
-			s.settings.StringAllowEmpty(settings.KeyJavLoginMessage)),
-		LastLoginAt: s.settings.StringAllowEmpty(settings.KeyJavLastLoginAt),
+	// 状态要**归一化**再用：历史库里存的是 ""/"ok"/"error" 三种，
+	// 而「有没有 token」不等于「能不能用」—— 老实现把前者当后者显示，
+	// 于是 token 失效之后界面照旧写着「正常」。
+	hasToken := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken)) != ""
+	status := loginStatusOf(s.settings.StringAllowEmpty(settings.KeyJavLoginStatus), hasToken)
+	loginMessage := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLoginMessage))
+	if !hasToken && status == LoginStatusInvalid {
+		// 没有 token 却说「登录已失效」是自相矛盾的（失效的是谁？）。
+		// 这一档只在「清掉 token 之后、状态还留着上次的 invalid」时出现 ——
+		// 界面该说「未登录」，用户才知道下一步是去登。
+		// 上游那句「請登錄帳號」也要一起收掉：状态已经是「未登录」，
+		// 再挂一句错误文案只会让人以为哪里坏了。
+		status = LoginStatusUnknown
+		loginMessage = ""
+	}
 
-		APIBase:        strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavAPIBase)),
-		APINodes:       s.apiNodes(),
-		JavbusBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavJavbusBase)),
-		SiteBase:       strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavSiteBase)),
-		LTXBase:        strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
-		LTXHasCode:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXSyncCode)) != "",
-		LTXTrawlURL:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)),
+	view := ConfigView{
+		Enabled:         s.Enabled(),
+		Username:        strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)),
+		HasPassword:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavPassword)) != "",
+		HasToken:        hasToken,
+		LoginStatus:     status,
+		LoginMessage:    loginMessage,
+		LoginStatusText: LoginStatusLabel(status),
+		LastLoginAt:     s.settings.StringAllowEmpty(settings.KeyJavLastLoginAt),
+		LoginCheckedAt:  s.settings.StringAllowEmpty(settings.KeyJavLoginCheckedAt),
+
+		APIBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavAPIBase)),
+		APINodes:    s.apiNodes(),
+		JavbusBase:  strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavJavbusBase)),
+		SiteBase:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavSiteBase)),
+		LTXBase:     strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
+		LTXHasCode:  strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXSyncCode)) != "",
+		LTXTrawlURL: strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)),
 		// 这一档要过 Cloudflare + Turnstile，没有 FlareSolverr 就取不到数据。
 		// 界面据此决定要不要显示「先去配 FlareSolverr」的提示。
-		LTXReady: strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)) != "",
+		LTXReady:       strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXTrawlURL)) != "",
 		UseProxy:       s.settings.Bool(settings.KeyJavUseProxy),
 		ProxyReady:     s.useProxy(),
 		EffectiveProxy: s.effectiveProxyLabel(),
@@ -416,7 +444,7 @@ func (s *Service) UpdateConfig(ctx context.Context, in ConfigInput) error {
 		settings.KeyJavJavbusBase:          strings.TrimSpace(in.JavbusBase),
 		settings.KeyJavSiteBase:            strings.TrimSpace(in.SiteBase),
 		settings.KeyJavLTXBase:             strings.TrimSpace(in.LTXBase),
-		settings.KeyJavLTXTrawlURL:          strings.TrimSpace(in.LTXTrawlURL),
+		settings.KeyJavLTXTrawlURL:         strings.TrimSpace(in.LTXTrawlURL),
 		settings.KeyJavUseProxy:            boolString(in.UseProxy),
 		settings.KeyJavDefaultParentID:     strings.TrimSpace(in.DefaultParentID),
 		settings.KeyJavDefaultPath:         strings.TrimSpace(in.DefaultDisplayPath),
@@ -569,37 +597,72 @@ func (s *Service) Login(ctx context.Context, username, password string) (string,
 	if err != nil {
 		// 登录失败原样带出上游的 message：那里写着「账号或密码错误」这类
 		// 用户能直接行动的原因，包一层反而丢信息。
-		s.markLogin(ctx, "error", err.Error())
+		//
+		// **封号要单独一档**：它的下一步动作不是「改密码」而是「换账号」，
+		// 混在 error 里用户会一直对着密码框试。
+		status := LoginStatusError
+		if javdb.IsBanned(err) {
+			status = LoginStatusBanned
+		}
+		_ = s.settings.UpdateSilent(ctx, map[string]string{
+			settings.KeyJavLoginStatus:    status,
+			settings.KeyJavLoginMessage:   err.Error(),
+			settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
+		})
+		s.resetAuthReport()
 		return "", upstreamErr(err)
 	}
 
 	// 登录成功顺带把账号密码一起存了 —— 用户在这一页填了它们，
 	// 就是想让它长期生效，不该要求他再点一次保存。
 	patch := map[string]string{
-		settings.KeyJavToken:        token,
-		settings.KeyJavUsername:     strings.TrimSpace(username),
-		settings.KeyJavPassword:     password,
-		settings.KeyJavLoginStatus:  "ok",
-		settings.KeyJavLoginMessage: "",
-		settings.KeyJavLastLoginAt:  time.Now().Format(time.RFC3339),
+		settings.KeyJavToken:          token,
+		settings.KeyJavUsername:       strings.TrimSpace(username),
+		settings.KeyJavPassword:       password,
+		settings.KeyJavLoginStatus:    LoginStatusOK,
+		settings.KeyJavLoginMessage:   "",
+		settings.KeyJavLastLoginAt:    time.Now().Format(time.RFC3339),
+		settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
 	}
 	if err := s.settings.Update(ctx, patch); err != nil {
 		return "", err
 	}
-	s.clientMu.Lock()
-	s.dbClient, s.dbKey = nil, ""
-	s.clientMu.Unlock()
+	s.resetClientCache()
+	s.resetAuthReport()
 	return token, nil
 }
 
-func (s *Service) markLogin(ctx context.Context, status, message string) {
+// Logout 退出登录：清掉 token 与密码，让这台实例立刻回到「匿名」状态。
+//
+// # 为什么要有这个按钮
+//
+// 用户的诉求很直接：**不想登了就退出来，少一个被封的理由**。上游是按账号
+// 行为判风控的（这个号已经因为「浏览速度远超正常用户」被封过一次），
+// 而只要库里还留着 token，后台的订阅检查、磁链补扫、详情补缺就会一直带着
+// 登录身份打上游 —— 用户看不到这些请求，也没法从界面上关掉。
+//
+// 清掉 token 之后：所有请求都不再带 authorization；榜单/搜索/磁链/刮削
+// 会自动改走官网 HTML 通道（仍然可用，只是 TOP250 与「按实体搜」不可用）。
+//
+// 保留 `jav_username`：它不参与任何请求，留着只是让下次登录少打一遍账号。
+func (s *Service) Logout(ctx context.Context) error {
 	if s.settings == nil {
-		return
+		return errNotReady()
 	}
-	_ = s.settings.UpdateSilent(ctx, map[string]string{
-		settings.KeyJavLoginStatus:  status,
-		settings.KeyJavLoginMessage: message,
-	})
+	if err := s.settings.Update(ctx, map[string]string{
+		settings.KeyJavToken:          "",
+		settings.KeyJavPassword:       "",
+		settings.KeyJavLoginStatus:    LoginStatusUnknown,
+		settings.KeyJavLoginMessage:   "",
+		settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
+	}); err != nil {
+		return err
+	}
+	// 客户端缓存里还握着 token，必须重建；去重记号也要清 ——
+	// 否则下次登录成功时状态可能因为记号相同而不写库。
+	s.resetClientCache()
+	s.resetAuthReport()
+	return nil
 }
 
 // TestConnection 同时探活 JAVDB 与 JAVBUS。
@@ -620,10 +683,12 @@ func (s *Service) probeJavdb(ctx context.Context, out *TestConnectionResult) {
 		return
 	}
 
+	token := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken))
+	username := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername))
+
 	// 配了账号密码但还没 token 时顺手登录一次：这正是用户点「测试连接」
 	// 最想确认的事，让他再去找「登录」按钮是多余的。
-	if s.settings.StringAllowEmpty(settings.KeyJavToken) == "" &&
-		strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)) != "" {
+	if token == "" && username != "" {
 		start := time.Now()
 		token, err := s.Login(ctx, "", "")
 		latency := time.Since(start).Milliseconds()
@@ -637,15 +702,60 @@ func (s *Service) probeJavdb(ctx context.Context, out *TestConnectionResult) {
 		return
 	}
 
+	// 有 token 时**必须验 token**，不能再拿日榜探活。
+	//
+	// 这是「设置页说正常、功能却用不了」的另一半根因：日榜（Hot）不需要登录，
+	// 所以 token 早就废了它照样 200 —— 测试连接永远回「连通成功」，
+	// 而用户点开 Top250 是一片空白。Top250 是唯一一条必须登录的接口，
+	// 拿它验才有意义。
+	if token != "" {
+		start := time.Now()
+		movies, err := client.Top250(ctx, "all", "", 1, 1)
+		latency := time.Since(start).Milliseconds()
+		if err != nil {
+			msg := err.Error()
+			// 认证类错误在这里落库：用户点「测试连接」就是在确认「还能不能用」。
+			if javdb.IsAuthError(err) {
+				status := LoginStatusInvalid
+				if javdb.IsBanned(err) {
+					status = LoginStatusBanned
+				}
+				s.writeLoginStatus(status, msg)
+				msg = LoginStatusLabel(status) + "：" + msg
+			}
+			out.Javdb = ConnectionResult{Message: msg, LatencyMS: latency}
+			return
+		}
+		// 验过了：状态翻回正常（这里同步写，探活本来就是个慢操作，
+		// 而且用户点这一下就是想要一个确定结论）。
+		if err := s.settings.Update(ctx, map[string]string{
+			settings.KeyJavLoginStatus:    LoginStatusOK,
+			settings.KeyJavLoginMessage:   "",
+			settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
+		}); err != nil {
+			out.Javdb = ConnectionResult{Message: err.Error(), LatencyMS: latency}
+			return
+		}
+		s.resetAuthReport()
+		out.LoggedIn = true
+		detail := "token " + maskSecret(token)
+		if len(movies) == 0 {
+			detail += "（Top250 返回 0 条，可能是该分类为空）"
+		}
+		out.Javdb = ConnectionResult{OK: true, Message: "登录有效（Top250 可读）",
+			LatencyMS: latency, Detail: detail}
+		return
+	}
+
 	start := time.Now()
-	// 探活用日榜：不需要 token、一次请求就回，正好验签名与节点。
+	// 没有 token 时只能探签名与节点：日榜不需要登录、一次请求就回。
 	_, err = client.Hot(ctx, "daily", "0")
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		out.Javdb = ConnectionResult{Message: err.Error(), LatencyMS: latency}
 		return
 	}
-	out.Javdb = ConnectionResult{OK: true, Message: "连通成功", LatencyMS: latency}
+	out.Javdb = ConnectionResult{OK: true, Message: "连通成功（未登录，Top250 不可用）", LatencyMS: latency}
 }
 
 func (s *Service) probeJavbus(ctx context.Context, out *TestConnectionResult) {
@@ -835,5 +945,3 @@ func (s *Service) WatermarkDir() string {
 	}
 	return strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavWatermarkDir))
 }
-
-

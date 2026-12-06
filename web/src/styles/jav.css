@@ -614,6 +614,41 @@
   color: var(--text-muted);
 }
 
+/* 出错：红。用于「登录已失效 / 账号被封 / 登录失败」——
+ * 这几档必须一眼看出来，不能再像老版本那样跟着 has_token 显示成「已配置」。 */
+.jav-pill--danger {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+/* 待确认：黄。用于「存下来了但没验过」—— 既不是好也不是坏，
+ * 用户需要再点一次「测试连接」才能定性。 */
+.jav-pill--warn {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+
+/* 登录状态后面跟着的那句上游原话（「帳號已被禁用：…」）。
+ * 单行截断 + title 悬停看全文：它可能很长，但一个字都不能省 ——
+ * 那正是用户判断「到底是被封还是没登录」的唯一依据。 */
+.jav-login__message {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+/* 榜单的「数据来自官网页面」提示（未登录降级时才出现）。
+ * 用中性色而不是告警色：它不是错误，只是告诉用户「这一档只有一页」。 */
+.jav-rank-notice {
+  margin: 4px 0 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
 /* 弹窗里影片卡上的两样东西都**压在封面上**（不再占卡片下方一行）：
  * 状态左上、跳过右上；批量模式的勾选圈也用左上（与状态不同时出现）。
  * 配色与订阅卡的 .sub-card__status--* 同一套，别的地方看着才一致。 */

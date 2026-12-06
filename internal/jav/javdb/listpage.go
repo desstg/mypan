@@ -322,22 +322,45 @@ func retryableListStatus(status int) bool {
 //
 // 只在直连给出「地区封锁页」或网络错误时才换代理试一次 ——
 // 不是两个都试，否则每一页都要打两次外站。
-func (c *Client) fetchListPage(ctx context.Context, url string) ([]Movie, int, error) {
-	if err := c.throttle(ctx); err != nil {
+func (c *Client) fetchListPage(ctx context.Context, pageURL string) ([]Movie, int, error) {
+	// 与 HTML 通道同一个镜像兜底：官网域名会按 580 → 581 → 582 递增更换，
+	// 而清单页/实体作品页也走这条路，换域之后同样是「一片空白」。
+	res, err := withMirrorFallback(ctx, c, pageURL, func(u string) (siteListPage, error) {
+		return c.fetchListPageOne(ctx, u)
+	})
+	if err != nil {
 		return nil, 0, err
 	}
+	return res.movies, res.total, nil
+}
 
-	movies, total, err := c.fetchListPageOnce(ctx, url, c.direct)
+// siteListPage 是「一页清单」的两个返回值，供 withMirrorFallback 的泛型使用。
+type siteListPage struct {
+	movies []Movie
+	total  int
+}
+
+// fetchListPageOne 抓**一个地址**上的清单页（含直连/代理两条出口）。
+func (c *Client) fetchListPageOne(ctx context.Context, pageURL string) (siteListPage, error) {
+	if err := c.throttle(ctx); err != nil {
+		return siteListPage{}, err
+	}
+
+	movies, total, err := c.fetchListPageOnce(ctx, pageURL, c.direct)
 	if err == nil {
-		return movies, total, nil
+		return siteListPage{movies: movies, total: total}, nil
 	}
 	// 代理这条路只有在**配了代理**、且直连是被地区封的情况下才值得再试。
 	// 其余错误（404 / 被反爬 403 / 超时）换条路也还是同一个结果，
 	// 多打一次只是把封锁拖长。
 	if !c.hasProxy || !isRegionBlocked(err) {
-		return nil, 0, err
+		return siteListPage{}, err
 	}
-	return c.fetchListPageOnce(ctx, url, c.http)
+	movies, total, err = c.fetchListPageOnce(ctx, pageURL, c.http)
+	if err != nil {
+		return siteListPage{}, err
+	}
+	return siteListPage{movies: movies, total: total}, nil
 }
 
 // fetchListPageOnce 用指定的那个 http.Client 抓一次。
@@ -370,6 +393,14 @@ func (c *Client) fetchListPageOnce(ctx context.Context, url string, hc *http.Cli
 		return nil, 0, &regionBlockedError{err: berr}
 	}
 	movies, total := ParseListPage(html)
+	// 「页面里有卡片标记，却一条都解析不出来」= 官网改版了，不是「到底了」。
+	//
+	// 这两种情况在调用方那里走完全不同的分支：一个是「安静地结束翻页」，
+	// 一个是「这条路坏了」。混成一片空白的话，界面上就是「这个清单/这个演员
+	// 什么都没有」，而真正的原因此刻还看不出来。
+	if len(movies) == 0 && strings.Count(html, `class="box"`) > 0 {
+		return nil, 0, &APIError{Message: "官网页面结构变了：有卡片标记但解析不出影片"}
+	}
 	return movies, total, nil
 }
 

@@ -226,6 +226,12 @@ const (
 	KeyJavLoginStatus  = "jav_login_status"
 	KeyJavLoginMessage = "jav_login_message"
 	KeyJavLastLoginAt  = "jav_last_login_at"
+	// KeyJavLoginCheckedAt 是**最近一次真实校验** token 的时刻。
+	//
+	// 与 last_login_at 的区别：那个是「填账号密码/粘贴 token 的时刻」，
+	// 这个是「上游真的认了这串 token 的时刻」（每次带 token 的请求成功或失败
+	// 都会刷新）。判断「现在还能不能用」只能看它。
+	KeyJavLoginCheckedAt = "jav_login_checked_at"
 
 	// 网络。
 	KeyJavAPIBase = "jav_api_base"
@@ -253,6 +259,13 @@ const (
 	// 与 strm_flaresolverr_url 分开一个键：那个是刮削用的通用出口，这个专供
 	// LTX 那一档 —— 两者可能指向不同实例，也可能只有一个被启用。
 	KeyJavLTXTrawlURL = "jav_ltx_trawl_url"
+
+	// KeyJavLTXCatalogOffset 是「目录驱动入库」的扫描线（已处理到 LTX 目录的第几条）。
+	//
+	// 落库而不是放内存：那条后台循环是长期的补库工作（LTX 站 2026-12 约 6987 条），
+	// 重启之后从头再走一遍虽然幂等，但每重启一次就要把已处理过的几千条重新翻一遍 ——
+	// 那是白烧 trawl 唯一的浏览器池。见 jav/ltx_catalog.go。
+	KeyJavLTXCatalogOffset = "jav_ltx_catalog_offset"
 	// KeyJavLTXUseProxy 控制 trawl 出网要不要走全局代理。
 	//
 	// ⚠️ 实测**必须开**：trawl 直连本站会被判 `datacenter-ip-blocked`
@@ -782,6 +795,7 @@ func defaultSpecs() []Spec {
 		{Key: KeyJavLoginStatus, Type: TypeString, Default: "unknown", Hidden: true},
 		{Key: KeyJavLoginMessage, Type: TypeString, Default: "", Hidden: true},
 		{Key: KeyJavLastLoginAt, Type: TypeString, Default: "", Hidden: true},
+		{Key: KeyJavLoginCheckedAt, Type: TypeString, Default: "", Hidden: true},
 
 		{Key: KeyJavAPIBase, Type: TypeString, Default: "https://jdforrepam.com/api", Hidden: true},
 		// 三个官方镜像。域名被墙时换一个，或在这里改 Base。
@@ -809,6 +823,7 @@ func defaultSpecs() []Spec {
 		{Key: KeyJavLTXSyncCode, Type: TypeString, Default: "", Sensitive: true, Hidden: true},
 		// trawl 地址（内网地址，不是密钥）。空 = 这一档不可用。
 		{Key: KeyJavLTXTrawlURL, Type: TypeString, Default: "", Hidden: true},
+		{Key: KeyJavLTXCatalogOffset, Type: TypeString, Default: "0", Hidden: true},
 		// 默认开：直连会被 Cloudflare 判机房 IP（见键定义处）。
 		{Key: KeyJavLTXUseProxy, Type: TypeBool, Default: "true", Hidden: true},
 		// 默认开代理：JAVDB 与 JAVBUS 都是境外站，国内直连基本不通。

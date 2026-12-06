@@ -47,13 +47,19 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 		if msg == "" {
 			msg = "登录失败：没有拿到 token"
 		}
-		return "", &APIError{Message: msg}
+		err := &APIError{Message: msg, Action: env.Action}
+		// 封号也走这一支（action=BannedUser）：上报上去，让设置页把状态
+		// 从「正常」改成「已被封禁」，而不是只弹一句 toast。
+		c.reportAuthError(err)
+		return "", err
 	}
 
+	token := NormalizeToken(sess.Token)
 	c.mu.Lock()
-	c.token = sess.Token
+	c.token = token
+	c.authNotified = ""
 	c.mu.Unlock()
-	return sess.Token, nil
+	return token, nil
 }
 
 // Search 搜索（默认参数版：相关度排序、不按最新优先）。
@@ -235,7 +241,14 @@ func (c *Client) Top250(ctx context.Context, typeParam, typeValue string, page, 
 		"page":           {strconv.Itoa(page)},
 		"limit":          {strconv.Itoa(limit)},
 	}, &data)
-	return data.Movies, err
+	if err != nil {
+		return nil, err
+	}
+	// 这是唯一一条**必须**带 token 的接口，它成功就等于「token 是好的」。
+	// 清掉上报记号，好让下一次失效还能再报一次（账号解封 / 换了新 token 之后
+	// 状态要能恢复，不能一直停在「已失效」）。
+	c.reportAuthOK()
+	return data.Movies, nil
 }
 
 // ActorRank 取演员热度榜。type：0 有码 / 1 无码 / 2 欧美 / 3 FC2。

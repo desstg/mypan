@@ -286,6 +286,15 @@ export interface JavRankingResult {
    * 60 条 20 一页时会算出 4 页、多出一个空页。
    */
   total?: number;
+  /**
+   * 这批数据从哪来：`upstream`（移动端 API）/ `site`（官网页面，未登录时的降级）。
+   *
+   * 未登录时榜单其实来自官网页面 —— 每档只有一页（实测 60 条），
+   * 界面要把这件事说出来，否则看着像「今天榜单就这么点片子」。
+   */
+  source?: string;
+  /** 降级时给用户看的一句话说明。 */
+  notice?: string;
 }
 
 /** 订阅的目标类型。 */
@@ -612,9 +621,20 @@ export interface JavConfig {
   username: string;
   has_password: boolean;
   has_token: boolean;
+  /**
+   * 真实的登录状态：ok / unverified / invalid / banned / error / unknown。
+   *
+   * **不要用 has_token 当状态判据** —— 「有 token」和「token 还能用」是两件事，
+   * 老版本把它们混为一谈，于是 token 被上游作废之后界面照旧写着「正常」。
+   */
   login_status: string;
+  /** 上面那个状态的中文说法（后端给，直接显示即可）。 */
+  login_status_text: string;
+  /** 上游原话（如「帳號已被禁用：…」），不是空话术。 */
   login_message: string;
   last_login_at: string;
+  /** 最近一次**真实校验** token 的时刻（成功或失败都会刷新）。 */
+  login_checked_at: string;
 
   api_base: string;
   api_nodes: JavAPINode[];

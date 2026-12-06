@@ -80,6 +80,72 @@ func (h *Handler) loginJav(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// loginJavToken 用**手工粘贴的 token** 登录（第二种登录方式）。
+//
+// 为什么不复用 loginJav：那条路的入参是账号密码，语义完全不同 ——
+// 这里不碰密码，只认一串 token。分开之后「账号密码登录」这条路可以保持原样。
+//
+// 成功与否的判据是**真的打了一次 Top250**（唯一必须登录的接口），
+// 不是「token 格式对不对」。老实现的毛病就是「存进去就算登录成功」。
+func (h *Handler) loginJavToken(w http.ResponseWriter, r *http.Request) {
+	if !h.javReady(w) {
+		return
+	}
+	var in struct {
+		Token string `json:"token"`
+	}
+	if err := decodeJSON(r, &in); err != nil {
+		writeErr(w, err)
+		return
+	}
+	res, err := h.jav.LoginWithToken(r.Context(), in.Token)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeOK(w, res)
+}
+
+// logoutJav 退出登录：清掉 token 与密码（用户的「不想登了就退出来，防止封号」）。
+//
+// 与登录成对存在。清完之后这台实例发出的所有请求都不再带 authorization，
+// 榜单/搜索/磁链/刮削自动改走官网页面 —— 功能仍在，只是没有登录身份。
+func (h *Handler) logoutJav(w http.ResponseWriter, r *http.Request) {
+	if !h.javReady(w) {
+		return
+	}
+	if err := h.jav.Logout(r.Context()); err != nil {
+		writeErr(w, err)
+		return
+	}
+	view, err := h.jav.Config(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+// ltxCatalogStep 手动跑**一页** LTX 目录入库（见 jav/ltx_catalog.go）。
+//
+// 后台那条循环自己会跑，这个端点只是给「刚配好、想立刻验一下」和排查用的：
+// 跑一页（默认 50 条）、返回这一页的统计。它**照样占用 trawl**，所以不挂自动轮询，
+// 一次一页、手动点。
+func (h *Handler) ltxCatalogStep(w http.ResponseWriter, r *http.Request) {
+	if !h.javReady(w) {
+		return
+	}
+	res, err := h.jav.LTXCatalogStep(r.Context())
+	if err != nil {
+		// 这里必须**翻译**成可读错误。直接 writeErr(err) 会让「trawl 连不上」
+		// 变成一句「服务内部错误 500」—— 用户完全不知道是哪个配置的问题
+		// （2026-12-06 实测：把 trawl 指到死端口，接口就只回这一句）。
+		writeErr(w, jav.WrapUpstreamErr(err))
+		return
+	}
+	writeOK(w, res)
+}
+
 // testJavConnection 探活 JAVDB 与 JAVBUS。
 //
 // 这是整个模块的第一个真机判据：签名算法对不对、代理通不通、
@@ -237,6 +303,10 @@ func writeRanking(w http.ResponseWriter, r *http.Request, h *Handler, query jav.
 		"movies": res.Movies,
 		"actors": res.Actors,
 		"total":  res.Total,
+		// source / notice：未登录时榜单来自官网页面，界面据此提示一句 ——
+		// 「这份榜单只有一页」这件事必须说出来，否则看起来像上游少了内容。
+		"source": res.Source,
+		"notice": res.Notice,
 	})
 }
 
@@ -260,6 +330,8 @@ func (h *Handler) javLocalMovies(w http.ResponseWriter, r *http.Request) {
 		Tag:     q.Get("tag"),
 		Sort:    q.Get("sort"),
 		Desc:    desc,
+		// ltx=1 只列「有 LTX 链接的影片」—— 影库页旁边那个 LTX tab 用它。
+		LTXOnly: q.Get("ltx") != "" && q.Get("ltx") != "0",
 		Limit:   size,
 		Offset:  (page - 1) * size,
 	}
