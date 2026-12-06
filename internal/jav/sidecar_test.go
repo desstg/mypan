@@ -400,6 +400,14 @@ func TestSidecarFileName(t *testing.T) {
 		{"破解 + 4K", "SSIS-001", quality.Marks{Uncensored: true, FourK: true}, "SSIS-001-U-4K.json"},
 		{"三样都占", "SSIS-444", quality.Marks{Uncensored: true, Subtitle: true, FourK: true},
 			"SSIS-444-UC-4K.json"},
+		// LTX（2026-12-07 进契约）：整理那边只读名字，不写进名字里就等于
+		// 「视频名永远看不出这是 LTX 版」。LTX 占 U 的位置，两者同时为真只写 LTX
+		// （见 quality.Marks.Canonical）。
+		{"LTX 版", "MRSS-104", quality.Marks{LTX: true}, "MRSS-104-LTX.json"},
+		{"LTX + 中字", "MRSS-104", quality.Marks{LTX: true, Subtitle: true}, "MRSS-104-LTX-C.json"},
+		{"LTX + 4K", "MRSS-104", quality.Marks{LTX: true, FourK: true}, "MRSS-104-LTX-4K.json"},
+		{"LTX + 破解只写 LTX", "MRSS-104",
+			quality.Marks{Uncensored: true, LTX: true}, "MRSS-104-LTX.json"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -415,8 +423,10 @@ func TestSidecarFileName(t *testing.T) {
 			if number != c.number {
 				t.Errorf("拆回的番号 = %q，want %q", number, c.number)
 			}
-			if marks != c.marks {
-				t.Errorf("拆回的标记 = %+v，want %+v", marks, c.marks)
+			// 比的是**归一后**的标记：`{U, LTX}` 写出来只有 `-LTX`，拆回来也就是
+			// 只有 LTX —— 这正是 Marks.Canonical 那条「LTX 赢」的口径。
+			if want := c.marks.Canonical(); marks != want {
+				t.Errorf("拆回的标记 = %+v，want %+v", marks, want)
 			}
 		})
 	}
@@ -808,10 +818,15 @@ func TestWriteSidecarLTXFromCommentBody(t *testing.T) {
 	if res["ltx"] != true {
 		t.Errorf("正文里写了 LTX，resource.ltx 应当为 true，got %v", res["ltx"])
 	}
-	// 但**文件名后缀不能跟着变**：Marks 刻意不带 LTX（那是整理侧的命名契约）。
-	// 名字里的 `restored` 本来就带 -U（破解），这里只钉「LTX 没混进后缀」。
-	if got := folders.uploads[0].FileName; strings.Contains(strings.ToUpper(got), "LTX") {
-		t.Errorf("侧车文件名不该因为 LTX 多一个标记，got %q", got)
+	// 文件名后缀**要跟着变**（2026-12-07 用户改的口径）：
+	// 侧车名是目录整理那边**唯一**的输入（它只读名字、不读内容），
+	// 名字里不写 `-LTX`，整理出来的视频名就永远看不出这是 LTX 版 ——
+	// 而海报上贴的却是 ltx.png，两边对不上。
+	//
+	// `restored` 在 DetectTags 眼里是「破解」，而 Marks 里 LTX 占着 U 的位置
+	// （`Marks.Canonical` 里 LTX 赢），所以这里出的是 `-LTX` 而不是 `-U-LTX`。
+	if got := folders.uploads[0].FileName; got != "MRSS-104-LTX.json" {
+		t.Errorf("侧车文件名 = %q，期望 MRSS-104-LTX.json（LTX 进标准后缀）", got)
 	}
 }
 

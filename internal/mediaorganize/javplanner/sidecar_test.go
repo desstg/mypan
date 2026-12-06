@@ -1784,3 +1784,65 @@ func TestPlanRenameDirNumberOnly(t *testing.T) {
 		t.Fatalf("目录改名结果 = %q，期望 IPX-680", got)
 	}
 }
+
+// TestSidecarRenamesVideoWithLTXMark 侧车名里带 `-LTX`（2026-12-07 起的标准后缀）
+// 时，视频名与目录名各是什么。
+//
+// 用户问的就是这一条：「改了之后，通过目录整理，视频名会是 `ABC-123-LTX.mp4` 吗」。
+// 答案在这里钉死：**会是**，因为整理只读侧车名，而侧车名现在写着 `-LTX`。
+//
+// 三件事一起钉：
+//   - 视频名带 `-LTX`（与侧车逐字对齐，emby 才配得上 nfo）；
+//   - 目录名**还是裸番号**（`-LTX` 是质量标记，不进目录名 —— 同一部片的几个版本
+//     要住同一个目录，这是既有口径）；
+//   - 侧车自己不动（名字已经对了，幂等）。
+//
+// `-LTX-C-4K` 这一组是故意的：它是「多段后缀」的最坏形状，一次只吃一段的实现
+// 会把 `MRSS-104-LTX-C` 当成番号带出来。
+func TestSidecarRenamesVideoWithLTXMark(t *testing.T) {
+	cases := []struct {
+		sidecar string
+		video   string // 改名后的期望
+	}{
+		{"MRSS-104-LTX.json", "MRSS-104-LTX.mp4"},
+		{"MRSS-104-LTX-C-4K.json", "MRSS-104-LTX-C-4K.mp4"},
+	}
+	for _, c := range cases {
+		t.Run(c.sidecar, func(t *testing.T) {
+			fs := newFakeFS()
+			const root = "/root"
+			fs.add(root, c.sidecar, 3776, false)
+			fs.add(root, "manko.fun.mp4", 358*mb, false)
+			target := fs.add(root, "整理库", 0, true)
+
+			plan := buildPlanWith(t, fs, root, target, seedConfig())
+
+			// 视频按侧车里的标记改名 —— 名字与侧车逐字对齐。
+			got := namesOf(actionsFor(plan, stageRename),
+				func(a moplan.PlanAction) string { return a.SourceName + "→" + a.TargetName })
+			want := "manko.fun.mp4→" + c.video
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("改名动作 = %v，want [%s]", got, want)
+			}
+
+			// 目录名只留番号。
+			var dirNames []string
+			for _, a := range actionsFor(plan, stageMoveIn) {
+				if a.Kind == moplan.ActionKindEnsureDir {
+					dirNames = append(dirNames, a.TargetName)
+				}
+			}
+			if len(dirNames) != 1 || dirNames[0] != "MRSS-104" {
+				t.Errorf("建的目录 = %v，期望 [MRSS-104]", dirNames)
+			}
+
+			// 侧车自己一个动作都不该有（名字已经是对的）。
+			for _, a := range plan.Actions {
+				if a.SourceName == c.sidecar && a.TargetName != "" && a.TargetName != c.sidecar &&
+					a.Kind == moplan.ActionKindRelocate && a.SourceParentID == a.TargetParentID {
+					t.Errorf("侧车不该被改名：%q → %q", a.SourceName, a.TargetName)
+				}
+			}
+		})
+	}
+}

@@ -422,7 +422,7 @@ func (s *Service) pickCandidate(ctx context.Context, sub *domain.JavSubscription
 		if err != nil {
 			return nil, "", err
 		}
-		pool = washEligible(pool, libMap, s.movieCodeLookup(ctx, pool))
+		pool = washEligible(pool, libMap, s.movieCodeLookup(ctx, pool), sub.LTXMode != "")
 		if len(pool) == 0 {
 			return nil, "没有可升级的超清资源", nil
 		}
@@ -590,11 +590,30 @@ func blacklistActorIDs(ba map[string]struct{}) []string {
 // 理由是「体积更大才算升级」：同为超清时体积是码率唯一的代理，
 // 比库里那颗还小的超清不可能更好，推了只会白占网盘配额。
 //
+// # keepLTX：LTX 版不吃这道判据（2026-12-07 补）
+//
+// 订阅开了 LTX 策略（`ltx_mode` 非空）时，**带 ltx 标签的候选一律放行**，
+// 不看超清也不比体积。理由很具体：
+//
+//   - 「仅 LTX」+ 洗版：池子在 `pickCandidate` 里已经被收窄成只有 LTX，
+//     再被这道闸按「库里已是超清且体积更大」剔掉 → 池子空 → 用户要的
+//     「把库里那版换成 LTX 修复版」永远推不动，而他要的正是这件事；
+//   - LTX 版的价值**不是分辨率更高**，而是同一份画质下 AI 修复过的画面
+//     （站方语：破綻の少ない復元版）。拿「分辨率 + 体积」去衡量它，
+//     等于用普通洗版的标准评判另一种东西。
+//
+// 这也让 upgrade 模式与 `preferLTX` 的语义对齐：那边是「有 LTX 就优先它」，
+// 这边如果还按体积否掉 LTX，两处就各说各话。
+//
 // codeOf 由调用方给出（候选表里不存番号，只存 movie_id），
 // 番号统一大写后再比 —— 大小写对不上就等于没洗版。
-func washEligible(cands []*domain.JavCandidate, library map[string]quality.LibraryQuality, codeOf func(string) string) []*domain.JavCandidate {
+func washEligible(cands []*domain.JavCandidate, library map[string]quality.LibraryQuality, codeOf func(string) string, keepLTX bool) []*domain.JavCandidate {
 	out := make([]*domain.JavCandidate, 0, len(cands))
 	for _, c := range cands {
+		if keepLTX && isLTXCandidate(c) {
+			out = append(out, c)
+			continue
+		}
 		if quality.ResolutionOf(c.ResourceScore, tagsOf(c), c.SizeBytes) < 2 {
 			continue
 		}

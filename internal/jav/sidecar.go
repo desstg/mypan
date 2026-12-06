@@ -361,6 +361,18 @@ func buildSidecar(in sidecarInput) ([]byte, string, error) {
 	tagsOfResource := quality.DetectTags(resName, in.HasHD, in.HasSub)
 	sizeBytes, _ := quality.ParseSizeBytes(sizeText)
 
+	// LTX 只判一次，两个出口都用它：
+	//   - 侧车内容的 `resource.ltx`（海报水印 `ltx` 的判据）；
+	//   - 侧车**文件名**里的 `-LTX`（目录整理那边唯一的输入，见下面 name 那一段）。
+	//
+	// 两处必须同源。以前只有内容那一处，于是侧车叫 `ABC-123-U.json`，
+	// 整理把视频改成 `ABC-123-U.mp4` —— 名字里看不出这是 LTX 版，
+	// 而海报上贴着 LTX 水印，两边对不上（用户 2026-12-07 要求改的）。
+	//
+	// 判据与 buildCandidate 那条路**同一个函数**（链接文件名 / 资源名 /
+	// 评论正文三处任一命中都算），免得「候选说是 LTX、侧车说不是」。
+	ltx := quality.LTXMarked(magnet, resName, in.CommentText, resSource == domain.JavSourceComment)
+
 	actors := make([]sidecarActorJSON, 0, len(in.Actors))
 	for _, a := range in.Actors {
 		if a == nil {
@@ -424,7 +436,7 @@ func buildSidecar(in sidecarInput) ([]byte, string, error) {
 			FromComment: resSource == domain.JavSourceComment,
 			// 判据与 buildCandidate 那条路**同一个函数**（链接文件名 / 资源名 /
 			// 评论正文三处任一命中都算），免得「候选说是 LTX、侧车说不是」。
-			LTX: quality.LTXMarked(magnet, resName, in.CommentText, resSource == domain.JavSourceComment),
+			LTX: ltx,
 		},
 		Quality: sidecarQualityJSON{
 			Resolution: tagsOfResource.ResolutionBadge(sizeBytes),
@@ -447,13 +459,19 @@ func buildSidecar(in sidecarInput) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	// 文件名带质量后缀：番号 + 字母段（U/C）+ 4K。整理那边就是靠读它把
+	// 文件名带质量后缀：番号 + 字母段（U/C）+ 4K，LTX 版则是 `-LTX`（+ 中字）。
+	// 整理那边就是靠读它把
 	// 番号与标记取回去的，不必再把 json 从网盘读下来。
 	// 分片编号（-cdN）不在这里 —— 一份侧车对应一颗资源，分片是视频层面的事。
+	//
+	// LTX 与「破解」在名字里**互斥**（`Marks.Canonical` 里 LTX 赢）：`ltx.png` 那张
+	// 水印画的字就是「LTX破解」，名字里再缀一个 `-U` 只是多一个谁也不用的字母。
+	// 所以 `ABC-123-LTX.json` 这一份就同时说明了「是 LTX 版」与「是破解版」。
 	name := sidecarFileName(number, quality.Marks{
 		Uncensored: tagsOfResource.Uncensored,
 		Subtitle:   tagsOfResource.Subtitle,
 		FourK:      tagsOfResource.FourK,
+		LTX:        ltx,
 	})
 	return data, name, nil
 }
@@ -820,7 +838,7 @@ func (s *Service) uploadSidecar(ctx context.Context, accountID int64, parentID, 
 	return err
 }
 
-// sidecarFileName 算侧车的文件名：`<番号>[-U|-C|-UC][-4K].json`。
+// sidecarFileName 算侧车的文件名：`<番号>[-U|-C|-UC|-LTX|-LTX-C][-4K].json`。
 //
 // 消毒走 sanitizeFolderName（它清的就是「不能做文件名的字符」那一组）：
 // 番号本身通常干净，但 FC2 那类带斜杠/空格的写法存在，而一个名字里的

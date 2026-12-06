@@ -208,7 +208,7 @@ func (b *builder) stageDeleteSmall() {
 
 // stageRename 给文件改名。两条路，按**该目录有没有侧车**分流：
 //
-//   - 有侧车 → 标准番号命名（番号-C / -U / -UC，带 4K 再缀 -4K）。整个目录一次算完，
+//   - 有侧车 → 标准番号命名（番号-C / -U / -UC / -LTX / -LTX-C，带 4K 再缀 -4K）。整个目录一次算完，
 //     因为多视频要按体积排出 cd1/cd2，逐文件遍历做不到这件事。
 //   - 没有侧车 → 既有的清理式改名（删 junk 字符 → 替换 → 删汉字 → 压缩 → 转大写），
 //     一行不改。那是「从文件名里能挤出什么就挤什么」的老办法。
@@ -649,12 +649,13 @@ func (b *builder) dirNameFor(dirID, finalName string) (string, bool) {
 func (b *builder) numberDirName(finalName string) string {
 	fallback := javrules.ExpectedDirName(finalName, b.planner.rules)
 	stem := stemOf(finalName)
-	// ① 剥 LTX 标记。它不在 BuildJavFileName 那套后缀里（见 quality.StripLTXMark），
-	//    不先剥掉的话 ParseJavFileName 会把它当成番号的一部分原样带出来。
+	// ① 剥 LTX 标记。`-LTX` 已经是标准后缀（ParseJavFileName 自己就吃），
+	//    但分享者贴的 `_LTX` / `451LTX` / `.LTX.` 那几种形态不在契约里 ——
+	//    这一步两种一起清，只为了拿到番号本体（mark 不在这里用）。
 	if stripped, hit := quality.StripLTXMark(stem); hit {
 		stem = stripped
 	}
-	// ② 剥质量标记（`-U` / `-C` / `-UC` / `-4K` / `-cdN`）。
+	// ② 剥质量标记（`-U` / `-C` / `-UC` / `-LTX` / `-4K` / `-cdN`）。
 	number, _, ok := quality.ParseJavFileName(stem)
 	if !ok {
 		return fallback

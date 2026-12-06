@@ -253,7 +253,18 @@ func (s *Service) runCheck(ctx context.Context, sub *domain.JavSubscription, run
 			for _, mg := range magnets {
 				// 磁链表那条路：语义一个字节都不动（两个来源的条目在这里形状一致，
 				// 来源站名只留在 jav_magnets.source 上，不进候选表）。
-				emit(mg, false)
+				//
+				// ⚠️ 但**元数据缺失怎么判**要按来源分（2026-12-07 补）：
+				// `jav_magnets` 里躺着的不只是 JAVDB 的磁链，还有 LTX 资源库
+				// 后台慢慢落进来的行（`source='ltx'`，见 ltx_catalog.saveCatalogLinks）
+				// 与评论合成的行。那两类**天生没有文件数 / 分辨率角标**——
+				// 一律按 `PromptOK`（缺就拒）判的话，库里那些 LTX 行永远是
+				// `PushOK=false`，于是「仅 LTX」的订阅在 trawl 打不开时整轮空转，
+				// 而盘上明明躺着已经入库的 LTX 链接。
+				//
+				// 判据与下面 commentMagnets / ltxMagnets 那两处**同一个**（allowUnknown），
+				// 免得同一条链接换个来源就换了结论。
+				emit(mg, sourceOfMagnet(mg) != "")
 			}
 
 			// 评论区那条路。
@@ -280,7 +291,21 @@ func (s *Service) runCheck(ctx context.Context, sub *domain.JavSubscription, run
 			//
 			// 「仅 LTX」同样要取 —— 它的字面意思就是「只推 LTX」，而这一站
 			// 是 LTX 最纯的来源；不取的话它只能从评论区里捞，经常整轮空转。
-			if sub.LTXMode != "" {
+			//
+			// ⚠️ **库里已经有 LTX 链接的片不再去问上游**（2026-12-07 补）：
+			// 那批链接是后台目录循环（`ltxCatalogLoop` → `saveCatalogLinks`）落到
+			// `jav_magnets` 里的，上面那段 `magnets` 已经把它们全 emit 进池了。
+			// 再打一次 trawl 拿到的是同一批东西，代价却是每部十几秒 + 一次风控
+			// 风险 —— 演员订阅几百部时这一条就是「整轮跑不完」与「跑得完」的差别。
+			//
+			// 判据就在手上（不用查库、不用新字段）：这一部的磁链行里只要有
+			// 一条来自 LTX 库（source=ltx）或名字本身带 LTX，就算「库里已有」。
+			// 判据与候选打标签那一步同源（见 buildCandidate 的 LTX 那一条），
+			// 所以不会出现「这里说已有、那边却说不是 LTX」。
+			//
+			// 拿不到的代价是「LTX 站新加的那几条要等后台目录循环补进来」——
+			// 那本来就是它 24 小时在干的事，而这里是订阅的实时性，值得换。
+			if sub.LTXMode != "" && !hasStoredLTX(magnets) {
 				for _, mg := range s.ltxMagnets(ctx, mv) {
 					// LTX 库那条路：与评论一样缺元数据（没有文件数/角标），
 					// 所以同样跳过不判。
@@ -335,9 +360,36 @@ func sourceOfMagnet(mg *domain.JavMagnet) string {
 	return ""
 }
 
+// hasStoredLTX 报告「这一部的磁链行里已经有一条 LTX 链接」。
+//
+// 判据与 buildCandidate 给候选打 ltx 标签那一条**同源**：
+//   - 来源是 LTX 资源库（`source=ltx`，站方事实，名字里未必带标记 ——
+//     实测 `IPX-811_restored_Jasna_0.11.3.mp4` 就没有）；
+//   - 或者名字/磁链本身带 LTX（quality.LTXMarked）。
+//
+// 为什么值得单独一个函数：订阅检查那条链上「要不要再打一次 trawl」全靠它，
+// 而 trawl 是整条链路里最贵的一步（每部首次十几秒 + 要过盾）。判据散在
+// 两处的话，迟早出现「这里说没有、于是白打一次上游，那边说本来就有」。
+func hasStoredLTX(magnets []*domain.JavMagnet) bool {
+	for _, mg := range magnets {
+		if mg == nil {
+			continue
+		}
+		if sourceOfMagnet(mg) == domain.JavSourceLTX {
+			return true
+		}
+		if quality.LTXMarked(mg.Magnet, mg.Name, mg.CommentText, false) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildCandidate 把一颗磁链判成一个候选。两条路（磁链表 / 评论区）共用它。//
 // allowUnknown：缺的元数据（分辨率角标、体积、文件数）是「跳过不判」还是「拒收」。
-// 磁链表传 false（与从前逐字节一致），评论区的链接传 true（见 quality.PromptOKCommentLink）。
+// 磁链表里来自上游站（javdb / javbus）的条目传 false（与从前逐字节一致）；
+// 评论合成的与 LTX 资源库的传 true —— 那两类天生没有角标与文件数
+// （见 quality.PromptOKCommentLink）。
 //
 // 返回 nil 表示这颗磁链连候选都不该产生（没有指纹、没有链接）。
 func (s *Service) buildCandidate(

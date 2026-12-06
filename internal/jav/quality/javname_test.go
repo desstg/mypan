@@ -25,6 +25,14 @@ func TestBuildAndParseJavFileNameRoundTrip(t *testing.T) {
 		{"FC2 那种多段番号", "FC2-PPV-1234567", Marks{Uncensored: true}, ".mp4"},
 		{"日期序号番号", "123456-789", Marks{Subtitle: true}, ".ts"},
 		{"小写番号也原样保留", "dvaj-725", Marks{FourK: true}, ".mp4"},
+		// LTX（2026-12-07 进契约）。注意「LTX + 破解」这一组：名字里只剩 -LTX，
+		// 拆回来也不该再有 Uncensored —— 见 Marks.Canonical 的说明。
+		{"LTX 版", "MRSS-104", Marks{LTX: true}, ".mp4"},
+		{"LTX + 中字", "MRSS-104", Marks{LTX: true, Subtitle: true}, ".mp4"},
+		{"LTX + 4K", "MRSS-104", Marks{LTX: true, FourK: true}, ".mp4"},
+		{"LTX + 中字 + 4K", "MRSS-104", Marks{LTX: true, Subtitle: true, FourK: true}, ".mkv"},
+		{"LTX 与破解同时为真时归一成 LTX", "MRSS-104",
+			Marks{Uncensored: true, LTX: true}.Canonical(), ".mp4"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -43,6 +51,11 @@ func TestBuildAndParseJavFileNameRoundTrip(t *testing.T) {
 			}
 			if marks != c.marks {
 				t.Errorf("标记 = %+v，want %+v", marks, c.marks)
+			}
+			// 幂等：整理过的名字再整理一次必须一个字节都不变
+			// （这条是「同一棵树跑两轮得到同一个名字」的判据）。
+			if again := BuildJavFileName(number, marks, 0, c.ext); again != full {
+				t.Errorf("二次拼装 = %q，want %q", again, full)
 			}
 		})
 	}
@@ -66,6 +79,14 @@ func TestBuildJavFileNameShape(t *testing.T) {
 		{"三样都占", Marks{Uncensored: true, Subtitle: true, FourK: true}, 0, "MOIL-001-UC-4K.mp4"},
 		{"第一个分片不编号", Marks{}, 1, "MOIL-001-cd1.mp4"},
 		{"分片编号排在 4K 之后", Marks{Uncensored: true, FourK: true}, 2, "MOIL-001-U-4K-cd2.mp4"},
+		// LTX 占字母段里 U 的位置（2026-12-07 定的）：这就是用户要的那个形状
+		// `ABC-123-LTX.mp4` —— 与 ltx.png「LTX破解」同一层意思，不再多一个 -U。
+		{"LTX 版", Marks{LTX: true}, 0, "MOIL-001-LTX.mp4"},
+		{"LTX + 中字", Marks{LTX: true, Subtitle: true}, 0, "MOIL-001-LTX-C.mp4"},
+		{"LTX + 4K", Marks{LTX: true, FourK: true}, 0, "MOIL-001-LTX-4K.mp4"},
+		{"LTX + 中字 + 4K", Marks{LTX: true, Subtitle: true, FourK: true}, 0, "MOIL-001-LTX-C-4K.mp4"},
+		{"LTX 与破解同时为真只写 LTX", Marks{Uncensored: true, LTX: true}, 0, "MOIL-001-LTX.mp4"},
+		{"LTX 分片", Marks{LTX: true}, 2, "MOIL-001-LTX-cd2.mp4"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -144,6 +165,16 @@ func TestParseJavFileNameTolerance(t *testing.T) {
 		{"SSIS-444-UC-4K-cd2", "SSIS-444", Marks{Uncensored: true, Subtitle: true, FourK: true}},
 		{"MOIL-001-cd10", "MOIL-001", Marks{}},
 		{"FC2-PPV-1234567-U-4K-cd1", "FC2-PPV-1234567", Marks{Uncensored: true, FourK: true}},
+		// LTX：标准形态（写侧那一种）与分享者随手写的两种段序都要认。
+		{"MRSS-104-LTX", "MRSS-104", Marks{LTX: true}},
+		{"mrss-104-ltx", "mrss-104", Marks{LTX: true}},
+		{"MRSS-104-LTX-C", "MRSS-104", Marks{LTX: true, Subtitle: true}},
+		{"MRSS-104-LTX-4K-cd2", "MRSS-104", Marks{LTX: true, FourK: true}},
+		// 段序反着写（`-C-LTX`）：循环吃后缀就是为了认这种。
+		{"MRSS-104-C-LTX", "MRSS-104", Marks{LTX: true, Subtitle: true}},
+		// 两个都写了：归一成 LTX（Marks.Canonical 的「LTX 赢」）。
+		{"MRSS-104-U-LTX", "MRSS-104", Marks{LTX: true}},
+		{"MRSS-104-UC-LTX", "MRSS-104", Marks{LTX: true, Subtitle: true}},
 	}
 	for _, c := range cases {
 		t.Run(c.in, func(t *testing.T) {

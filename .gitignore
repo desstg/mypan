@@ -67,3 +67,6 @@ drivers/115/
 
 # 本地排查脚本（临时，不入库）
 .probe/
+
+# pnpm 只在本地当 npm 的替代用法时才会生成（CI 用 npm ci + package-lock）
+/web/pnpm-lock.yaml

@@ -396,6 +396,114 @@ func hasTagOf(c *domain.JavCandidate, want string) bool {
 	return c != nil && containsTag(c.QualityTags, want)
 }
 
+// ————————————————————— 库里的 LTX 标签（2026-12-07） —————————————————————
+//
+// 这三条钉的是「LTX 已经在库里了」这一类事实怎么被订阅用上。
+// 背景：LTX 资源库现在是**后台目录循环**慢慢落库的（ltxCatalogLoop →
+// saveCatalogLinks），落到 `jav_magnets` 里就是 `source='ltx'` 的行。那些行
+// **天生没有文件数与分辨率角标**（LTX 站不给），于是以前在磁链表那条路上
+// 一律被判不合格 —— 「仅 LTX」的订阅在 trawl 打不开时整轮空转，
+// 而盘上明明躺着已经入库的 LTX 链接。
+
+// TestLTXOnlyPushesStoredLTXLinkWithoutBadges 库里那条 LTX 链接没有任何角标，
+// 「仅 LTX」也要能把它推出去。
+//
+// 反过来说：这条用例在「磁链表一律按 PromptOK 判」的老代码上必然失败
+// （缺文件数 + 缺体积 → 不合格），所以它是那次改动的判据。
+func TestLTXOnlyPushesStoredLTXLinkWithoutBadges(t *testing.T) {
+	f, off := fixtureWithPush(t)
+	ctx := context.Background()
+
+	// 不打 JAVBUS：这一部片上游一条磁链都没有，唯一的数据就是库里那条 LTX 行。
+	seedMovie(t, f, "m1", "ABC-123", "甲", nil)
+	mv := mustMovie(t, f, "m1")
+
+	btih := strings.Repeat("c", 40)
+	if !f.svc.saveMagnet(ctx, mv, mv.Number, domain.JavSourceLTX, domain.JavMagnet{
+		Fingerprint: btih, Btih: btih,
+		Name:   "ABC-123_restored_Jasna_0.11.3.mp4",
+		Magnet: "magnet:?xt=urn:btih:" + btih,
+		// HasSize / HasFiles 都留 false：这就是后台循环落库时的真实形状。
+	}) {
+		t.Fatal("seed LTX 磁链失败")
+	}
+
+	in := ltxSub(domain.JavLTXModeOnly)
+	in.TargetName = "ABC-123"
+	// 用户设了「至少 2GB」—— 而库里那条 LTX **没有体积**。
+	// 这正是「缺的元数据跳过不判」与「缺就拒」的分水岭：
+	// 磁链表那一路以前按「缺就拒」判，于是库里这些 LTX 行永远是 PushOK=false。
+	in.MinSizeMB = intPtr(2048)
+	view := seedSubWithCandidate(t, f, in)
+
+	res, err := f.svc.AutoPush(ctx, view.ID, false)
+	if err != nil {
+		t.Fatalf("AutoPush: %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("库里那条 LTX 链接应当被推出去，got %q", res.Message)
+	}
+	if len(off.calls) != 1 || !strings.Contains(off.calls[0].URLs[0], btih) {
+		t.Errorf("应当推库里那条 LTX，got %v", off.calls)
+	}
+}
+
+// TestHasStoredLTX 「库里已经有一条 LTX 链接」的判据。
+//
+// 它决定订阅检查要不要再去打一次 trawl（每部首次十几秒 + 过盾）。判据与
+// buildCandidate 打 ltx 标签那一条同源，所以这里逐条钉住三种成立形态，
+// 外加「普通磁链不算」这一条 —— 判宽了就等于「随便一部片都不再问 LTX 站」。
+func TestHasStoredLTX(t *testing.T) {
+	btih := strings.Repeat("d", 40)
+	plain := []*domain.JavMagnet{{
+		Btih: btih, Name: "ABC-123 1080p", Magnet: "magnet:?xt=urn:btih:" + btih,
+	}}
+	if hasStoredLTX(nil) || hasStoredLTX(plain) {
+		t.Error("没有 LTX 链接时不该判成已有")
+	}
+	if !hasStoredLTX([]*domain.JavMagnet{{Source: domain.JavSourceLTX,
+		Magnet: "magnet:?xt=urn:btih:" + strings.Repeat("e", 40)}}) {
+		t.Error("来源是 LTX 资源库就该判成已有（名字里未必带标记）")
+	}
+	if !hasStoredLTX([]*domain.JavMagnet{{Magnet: "magnet:?xt=urn:btih:" + btih,
+		Name: "ABC-123_LTX_U.mp4"}}) {
+		t.Error("名字里带 LTX 也算已有")
+	}
+	// nil 元素不许 panic：ListByMovie 正常不会给 nil，但这条判据在热路径上。
+	if hasStoredLTX([]*domain.JavMagnet{nil}) {
+		t.Error("nil 元素不该判成已有")
+	}
+}
+
+// TestWashEligibleKeepsLTXWhenSubWantsLTX 洗版模式下，LTX 候选不吃
+// 「库里已是超清且体积更大」那道闸 —— 只在订阅开了 LTX 策略时。
+//
+// 场景就是用户要的那个：「盘上已经是 4K 普通版，出来一颗 1080p 的 LTX 修复版，
+// 我要换成 LTX」。老的洗版判据会把那颗 LTX 直接丢掉（分辨率不到超清），
+// 于是「LTX 优先」在升级模式里永远选不到东西。
+func TestWashEligibleKeepsLTXWhenSubWantsLTX(t *testing.T) {
+	ltxCand := &domain.JavCandidate{
+		MovieID: "m1", MagnetName: "ABC-123 1080p", SizeBytes: 3 << 30,
+		QualityTags: []string{domain.JavQualityLTX, domain.JavQualityHD},
+	}
+	plainUHD := &domain.JavCandidate{
+		MovieID: "m1", MagnetName: "ABC-123 2160p", SizeBytes: 8 << 30,
+		QualityTags: []string{domain.JavQualityUHD, domain.JavQualityHD},
+	}
+	pool := []*domain.JavCandidate{ltxCand, plainUHD}
+	// 库里已经有 4K 20GB 的同一部片。
+	lib := map[string]quality.LibraryQuality{"ABC-123": {Resolution: 2, SizeBytes: 20 << 30}}
+	codeOf := func(string) string { return "ABC-123" }
+
+	if got := washEligible(pool, lib, codeOf, false); len(got) != 0 {
+		t.Errorf("不开 LTX 策略时两颗都该被洗版判据剔掉（1080p / 体积不够），got %d", len(got))
+	}
+	got := washEligible(pool, lib, codeOf, true)
+	if len(got) != 1 || got[0] != ltxCand {
+		t.Errorf("开了 LTX 策略应当只留下那颗 LTX，got %d 颗", len(got))
+	}
+}
+
 // 编译期钉一下：ValidLTXModes 与 domain 里的常量必须同一组取值 ——
 // 两边各写一份字面量，改一处漏一处就会「前端能选、后端报非法」。
 var _ = func() bool {

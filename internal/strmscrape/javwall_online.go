@@ -1079,6 +1079,102 @@ func readJavNumberFromSidecar(absDir string, files map[string]os.DirEntry, stem 
 	return strings.TrimSpace(probe.Number)
 }
 
+// findJavSidecarPath 返回「这一部片的侧车」该读/该写在哪条路径上。
+//
+// 三档，顺序固定：
+//
+//  1. 主干同名（`<主干>.json`）—— 整理过、或本程序写出来的常态；
+//  2. 主干前缀（侧车名带质量后缀，`<主干>-U.json`）；
+//  3. **同番号**（`quality.ParseJavFileName` 拆出来的番号相等）。
+//
+// 第 3 档是 2026-12-07 加的，配套「`-LTX` 进标准命名」那件事：视频被整理成
+// `ABC-123-LTX.mp4` 而侧车还叫 `ABC-123-U.json`（上一轮改名只成功了一半，
+// 或者用户先手动改了视频名）时，前两档都配不上 —— 那时**绝不能**当成
+// 「这一部没有侧车」，否则会在同一层凭空再写一份 `ABC-123-LTX.json`，
+// 一个目录两份侧车：emby 认哪份、生成器认哪份都不确定。
+//
+// 判据用「视频主干拆出的番号」对「侧车主干拆出的番号」，**不拿 t.number 比**：
+// t.number 可能带着站名（`091926-001-CARIB`）而文件名里没有，比不上。
+// 也不做「前缀互相包含」那种宽松匹配 —— 平铺目录里 `ABC-1234.mp4` 会被
+// `ABC-123.json` 前缀命中，那是把别人的侧车当自己的用。
+func findJavSidecarPath(t javScrapeTarget) string {
+	exact := filepath.Join(t.absDir, t.stem+".json")
+	if fileExists(exact) {
+		return exact
+	}
+	if name := findJavSidecarName(t.absDir, t.stem, true); name != "" {
+		return filepath.Join(t.absDir, name)
+	}
+	if name := findJavSidecarName(t.absDir, t.stem, false); name != "" {
+		return filepath.Join(t.absDir, name)
+	}
+	return exact // 都没有：用这个路径新建
+}
+
+// findJavSidecarName 在目录里找这一部的侧车文件名（不含路径），找不到返回空串。
+//
+// byPrefix 为真时只按「主干前缀」找（对应 findJavSidecarPath 的第 2 档），
+// 为假时只按「同番号」找（第 3 档）。
+func findJavSidecarName(absDir, stem string, byPrefix bool) string {
+	stem = strings.TrimSpace(stem)
+	if stem == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return ""
+	}
+	wantNumber := ""
+	if !byPrefix {
+		number, _, ok := quality.ParseJavFileName(stem)
+		if !ok {
+			return ""
+		}
+		if wantNumber = javNumberKey(number); wantNumber == "" {
+			return ""
+		}
+	}
+	var hits []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".json") {
+			continue
+		}
+		base := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		if byPrefix {
+			// ⚠️ 边界：`ABC-1234` 不能因为前缀是 `ABC-123` 就配上 —— 剩下的第一段
+			// 必须是分隔符（质量后缀与分片那套写法都以它打头）。
+			if !strings.HasPrefix(base, stem) {
+				continue
+			}
+			if rest := base[len(stem):]; rest != "" && !strings.ContainsAny(rest[:1], "-_. ") {
+				continue
+			}
+			hits = append(hits, e.Name())
+			continue
+		}
+		got, _, ok := quality.ParseJavFileName(base)
+		if !ok || javNumberKey(got) != wantNumber {
+			continue
+		}
+		hits = append(hits, e.Name())
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	// 稳定顺序：多个命中时取名字最小的那个（与 readJavNumberFromSidecar 同口径）。
+	sort.Strings(hits)
+	return hits[0]
+}
+
+// javNumberKey 是番号用于「是不是同一部」比对的形态：忽略大小写与分隔符。
+//
+// 只去分隔符、不做别的归一化 —— 与 `javplanner.sameNumber` 同一条口径
+// （再宽松就会把 `ABF-17-9` 当成 `ABF-179`）。
+func javNumberKey(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	return strings.NewReplacer("-", "", "_", "", " ", "").Replace(s)
+}
+
 // scrapeOneJav 处理一部片。返回 (补到了吗, 上游有这一部吗, 出错了)。
 //
 // 第二个返回值只在「没补到」时才有意义：`false` 表示 **JAVDB 与整条补缺链都没有
@@ -1117,7 +1213,7 @@ func (s *Service) scrapeOneJav(ctx context.Context, t javScrapeTarget, ri jav.Ro
 		// 就得到一份「标题已定稿、其余元素待补」的 nfo，补缺再照它的判据补其余。
 		// 反过来其实也行（重建走 ParseNFO→BuildNFOFromMeta，往返字节一致，
 		// 不会丢东西），只是要多绕一次重建 —— 选前者是因为它读起来就是那个顺序。
-		s.pushScrapedJavTitle(ctx, t, filepath.Join(t.absDir, t.stem+".json"))
+		s.pushScrapedJavTitle(ctx, t, findJavSidecarPath(t))
 		// 第二个返回值 = 「**上游确实没有这一部**」（`miss`），不是「这次没补到」：
 		// 网络/代理/超时那一档上游有没有是**未知**，把它报成「上游根本没有」会
 		// 把用户引去换源，而真正该修的是网络（见 jav.FetchSidecarFieldsByNumberWithMiss）。
@@ -1147,7 +1243,7 @@ func (s *Service) scrapeOneJav(ctx context.Context, t javScrapeTarget, ri jav.Ro
 	// **不是** ParseJavFileName —— LTX 刻意不在那套后缀里（见 StripLTXMark 的说明）。
 	ltx := quality.IsLTX(t.stem)
 
-	jsonPath := filepath.Join(t.absDir, t.stem+".json")
+	jsonPath := findJavSidecarPath(t)
 	if !fileExists(jsonPath) {
 		// 没有侧车：**也写一份**（用户明确要求）。
 		//
@@ -1333,7 +1429,7 @@ func readSidecarTitle(path string) string {
 //
 // 返回「真的做了什么」——调用方据此算进「补到」而不是「跳过」。
 func (s *Service) localJavRepair(t javScrapeTarget) bool {
-	jsonPath := filepath.Join(t.absDir, t.stem+".json")
+	jsonPath := findJavSidecarPath(t)
 	if !fileExists(jsonPath) {
 		return false // 本地也没有侧车：无从下手（上游没有 + 本地没有 = 真的补不了）
 	}
@@ -1469,6 +1565,11 @@ func javScrapeMarks(stem string) quality.Marks {
 	// `IPX-680_LTX-C` 剥完是 `IPX-680-C`，两条路都对；但若将来出现把质量段贴在
 	// LTX **之后**的写法，原样那份才吃得到。并集只会多认、不会少认，而**多认的
 	// 那一边永远是同一个文件名里真写着的后缀**，不是猜出来的。
+	// ⚠️ **LTX 刻意不在这里复制**（2026-12-07）：`Marks.LTX` 是标准命名（侧车/视频名）
+	// 的一部分，而本函数的产物只喂 `quality` 那一块（中字 / 破解 / 4K）。
+	// LTX 有它自己的出口：`quality.IsLTX(t.stem)` → `resource.ltx`（水印与
+	// `LTX破解` genre 都读它）。在这里复制一份的后果是两处判据并存 ——
+	// 一旦哪天只改了一处，就会出现「json 的 quality 说有 LTX、resource.ltx 说没有」。
 	var out quality.Marks
 	for _, cand := range javScrapeNumberCandidates(stem) {
 		if _, marks, ok := quality.ParseJavFileName(cand); ok {

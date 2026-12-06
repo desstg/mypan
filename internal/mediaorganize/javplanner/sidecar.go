@@ -8,7 +8,7 @@ import (
 	"litepan/internal/mediaorganize/javrules"
 )
 
-// 侧车（`<番号>[-U|-C|-UC][-4K].json`）的识别，以及「标准番号命名」。
+// 侧车（`<番号>[-U|-C|-UC|-LTX|-LTX-C][-4K].json`）的识别，以及「标准番号命名」。
 //
 // 侧车由 internal/jav/sidecar.go 在离线下载完成时写进资源所在的那一层目录。
 // 本包**只读它的文件名，不读它的内容**：
