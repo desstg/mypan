@@ -85,74 +85,84 @@ func TestLocalListLTXOnlyWithOtherFilters(t *testing.T) {
 	}
 }
 
-// TestSearchLTXOnlyKeepsOnlyLTX 钉住「LTX 页的搜索也只在 LTX 那批里搜」。
+// TestSearchLTXOnlyUsesLocalLTXLibrary 钉住「LTX 页的搜索范围 = LTX 页那一整个清单」。
 //
 // 用户 2026-12-08 的要求：LTX tab 的搜索栏，搜索范围只在 LTX 页的所有影片里。
 //
-// 这条走的是**本地回落**那条路（不打上游）：fixture 没有可用的 javdb client，
-// Search 会落到 searchLocal → movies.List(LTXOnly)。而那条落回**必须带着**
-// LTXOnly 往下传 —— 漏了的话上游一挂，用户在 LTX 页里就会看到全库的搜索结果。
+// 2026-12-10 改实现为**直接查本地** has_ltx 库，不再「上游搜完再按 has_ltx 收窄」。
+// 改的理由（NAS 上实测出来的形态，见 v3.1.9 发布说明）：上游一次一共只给几十条，
+// 那几十条若都不带 LTX，页面就成了「找到 41 条 · 已显示 0 · 没有找到相关内容」——
+// 数字与结论自相矛盾；而同一条关键词在本地 LTX 库里明明有 23 部匹配。
+// 根因是上游返回的那批**必然**是「本已有 has_ltx 标记的片」，收窄带不进任何新结果，
+// 却把范围限制在上游给的那几十条里。
 //
-// 上游那条路（filterLTXOnly）由 filterLTXOnly 直接钉，见下一条。
-func TestSearchLTXOnlyKeepsOnlyLTX(t *testing.T) {
+// 这条用例同时钉住三件事：
+//   - source 是本地：这条路不打上游，连 searchErr 都影响不到它；
+//   - 本地 LTX 库里匹配、而上游根本没返回的那部也必须命中（防回归的核心）；
+//   - 不带 LTXOnly 的搜索照旧走上游、照旧不按 LTX 收窄（影库那条没被改坏）。
+func TestSearchLTXOnlyUsesLocalLTXLibrary(t *testing.T) {
 	f := newCatalogFixture(t)
 	ctx := context.Background()
 
-	// 上游先给两部，落库。
+	// 上游只会给这一部，而且它没有 LTX 链接。
 	f.db.searchResult = []javdb.Movie{
-		{ID: "w1", Number: "SSIS-101", Title: "甲 中文字幕"},
-		{ID: "p1", Number: "SSIS-102", Title: "乙 中文字幕"},
+		{ID: "p1", Number: "SSIS-102", Title: "石原 无 LTX"},
 	}
-	if _, err := f.svc.Search(ctx, SearchParams{Keyword: "中文字幕", Page: 1}); err != nil {
-		t.Fatalf("seed search: %v", err)
+	// 本地另有一部带 LTX 的，标题里含同一个关键词 —— 上游那趟根本带不回它。
+	seed := &domain.JavMovie{ID: "w1", Number: "SSIS-201", Title: "石原 有 LTX"}
+	if err := f.svc.movies.Upsert(ctx, seed); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
-	// 只有 w1 有 LTX 链接（另外把它写成有 LTX 的那一部）。
 	if err := f.svc.movies.MarkHasLTX(ctx, "w1"); err != nil {
 		t.Fatalf("MarkHasLTX: %v", err)
 	}
 
-	// 上游那条路：搜索命中 500 条之后，在内存里按 has_ltx 收窄。
-	res, err := f.svc.Search(ctx, SearchParams{Keyword: "中文字幕", LTXOnly: true, Page: 1})
+	res, err := f.svc.Search(ctx, SearchParams{Keyword: "石原", LTXOnly: true, Page: 1})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	if res.Source != SourceUpstream {
-		t.Fatalf("这条用例要的是上游那条路，source = %q", res.Source)
+	if res.Source != SourceLocal {
+		t.Fatalf("LTX 页的搜索应当直接查本地，source = %q", res.Source)
+	}
+	if res.Notice != "" {
+		t.Errorf("这条路不打站点，不该有「在线站点不可用」那类提示，got %q", res.Notice)
 	}
 	if res.Total != 1 || len(res.Items) != 1 {
-		t.Fatalf("LTX 页的搜索只该剩 1 部，got total=%d items=%d", res.Total, len(res.Items))
+		t.Fatalf("只该命中本地那部有 LTX 的，got total=%d items=%d", res.Total, len(res.Items))
 	}
-	if res.Items[0].Number != "SSIS-101" {
-		t.Errorf("应当只剩有 LTX 链接的那部，got %q", res.Items[0].Number)
+	if res.Items[0].Number != "SSIS-201" {
+		t.Errorf("应当命中本地 LTX 库里的 SSIS-201，got %q", res.Items[0].Number)
 	}
 
-	// 不带 LTXOnly 时两部都在 —— 顺带证明影库那条搜索没被改坏。
-	all, err := f.svc.Search(ctx, SearchParams{Keyword: "中文字幕", Page: 1})
+	// 上游挂着也照样搜得到 —— 这是「不打上游」最直接的证据。
+	f.db.searchErr = errors.New("connect timeout")
+	again, err := f.svc.Search(ctx, SearchParams{Keyword: "石原", LTXOnly: true, Page: 1})
+	if err != nil {
+		t.Fatalf("上游挂着也不该报错: %v", err)
+	}
+	if again.Total != 1 || len(again.Items) != 1 {
+		t.Errorf("上游挂着时也该命中 1 部，got total=%d items=%d", again.Total, len(again.Items))
+	}
+
+	// 不带 LTXOnly：照旧走上游、照旧不按 LTX 收窄。
+	f.db.searchErr = nil
+	all, err := f.svc.Search(ctx, SearchParams{Keyword: "石原", Page: 1})
 	if err != nil {
 		t.Fatalf("Search(all): %v", err)
 	}
-	if all.Total != 2 {
-		t.Errorf("不带 LTXOnly 时应当搜到 2 部，got %d", all.Total)
+	if all.Source != SourceUpstream {
+		t.Errorf("影库那条搜索应当走上游，source = %q", all.Source)
 	}
-
-	// 上游挂了 → 回落本地，也必须保住 LTXOnly（否则 LTX 页里会冒出全库结果）。
-	f.db.searchErr = errors.New("connect timeout")
-	fallback, err := f.svc.Search(ctx, SearchParams{Keyword: "中文字幕", LTXOnly: true, Page: 1})
-	if err != nil {
-		t.Fatalf("回落不该报错: %v", err)
-	}
-	if fallback.Source != SourceLocal {
-		t.Fatalf("应当回落到本地，source = %q", fallback.Source)
-	}
-	if fallback.Total != 1 {
-		t.Errorf("回落也只在 LTX 范围内，应当 1 部，got %d", fallback.Total)
+	if all.Total != 1 {
+		t.Errorf("影库那条不该按 LTX 收窄，应当 1 部，got %d", all.Total)
 	}
 }
 
-// TestFilterLTXOnly 钉住内存里那道收窄（上游搜索命中之后用它）。
+// TestFilterLTXOnly 钉住内存里那道收窄工具本身。
 //
-// 它与 searchLocal 里的 `LTXOnly` 是**两条不同的路**：一个在 SQL（回落），
-// 一个在内存（上游拿回几百条之后）。两处判据必须同一个 —— 都读 has_ltx。
+// 注意它**已经不在搜索主链上了**：LTX tab 的搜索现在直接走 List 的 SQL 过滤
+// （见 searchLTXLocal），不再「先拿上游几百条再内存收窄」。留着这个函数是给
+// 需要「手上已有一批影片、只想挑出带 LTX 的」的调用方，以及这条例行用例。
 func TestFilterLTXOnly(t *testing.T) {
 	f := newCatalogFixture(t)
 	ctx := context.Background()

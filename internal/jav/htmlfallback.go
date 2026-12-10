@@ -136,12 +136,18 @@ func (s *Service) searchFromSite(ctx context.Context, keyword string, p SearchPa
 		// 本页是满的 → 后面至少还有一页，让「继续加载」保持可用。
 		total++
 	}
-	// LTX tab 的搜索：官网那一页拿回来的是**全站**命中，收窄成「有 LTX 链接」。
+	// 下面那段 p.LTXOnly 收窄（narrowToLTX）现在**只剩兜底**，正常流程走不到：
 	//
-	// 位置在 total 算完之后、出卡之前：收窄会让这一页变少，但 total 保持官网口径
-	// —— 前端据此继续翻页，后面几页里可能还有 LTX 的。反过来（按收窄后的条数算
-	// total）会让「这一页 0 条」直接把翻页停掉，漏掉第 2 页的 LTX 片。
+	// LTX tab 的搜索已在 Search 里、碰上游之前就分流到 searchLTXLocal（直接查本地
+	// 的 has_ltx 库），这条路不会再收到 LTXOnly。当初它的问题是「收窄这一页、但
+	// total 保留官网口径」—— 官网一页 20 条、未登录时全站只有 41 条，那 41 条若
+	// 都不带 LTX，页面就成了「找到 41 条 · 已显示 0 · 没有找到相关内容」，
+	// 数字与结论自相矛盾（v3.1.9 就是为这个改的）。
+	//
+	// 留着这个 if 只为兜底：万一哪天分流被改动，至少不会把全站结果当成 LTX 结果
+	// 放出来。走到它时会打一条 WARN —— 那不是正常状态。
 	if p.LTXOnly {
+		s.logWarn("jav site search got LTXOnly (unexpected)", "keyword", p.Keyword)
 		movies = s.narrowToLTX(ctx, movies)
 	}
 	return SearchResult{
@@ -155,11 +161,13 @@ func (s *Service) searchFromSite(ctx context.Context, keyword string, p SearchPa
 
 // narrowToLTX 把上游/官网拿回来的影片收窄成「库里有 LTX 链接的那些」。
 //
-// 走 upsertSummaries + LTXFlags（与主搜索那条路同一个判据）：官网结果里那些
+// 走 upsertSummaries + LTXFlags（与 filterLTXOnly 同一个判据）：官网结果里那些
 // 从没进过库的片当然不会有 LTX 链接，落库之后 has_ltx=0，自然被收掉。
 //
-// 读库失败时**原样返回**：降级成「这一页给全站结果」比给一页空白好，
-// 而来源标记仍然是官网，用户看得见那行提示。
+// 读库失败时**原样返回**：降级成「这一页给全站结果」比给一页空白好。
+//
+// ⚠️ 正常流程**不该走到这里**（见上面那段注释）：LTX tab 的搜索在 Search 里
+// 就分流到本地了。留着它是兜底 —— 万一分流被改动，至少不会把全站结果当 LTX 结果。
 func (s *Service) narrowToLTX(ctx context.Context, movies []javdb.Movie) []javdb.Movie {
 	if len(movies) == 0 {
 		return movies
