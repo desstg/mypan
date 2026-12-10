@@ -99,7 +99,7 @@
 
 ## ▎ 快速开始
 
-**Docker Compose 部署** · 镜像标签：`latest` 或指定 `v3.1.7`
+**Docker Compose 部署** · 镜像标签：`latest` 或指定 `v3.1.8`
 
 ### 一、先确认共享挂载已开启（用到 FUSE 挂载才需要）
 
@@ -262,14 +262,14 @@ services:
 
 ```bat
 :: Windows
-mypan-v3.1.7-windows-amd64.exe --listen 0.0.0.0:5211 --data-dir "D:\mypan\data"
+mypan-v3.1.8-windows-amd64.exe --listen 0.0.0.0:5211 --data-dir "D:\mypan\data"
 ```
 
 ```bash
 # macOS：先去掉下载隔离属性，否则会被 Gatekeeper 拦住
-chmod +x mypan-v3.1.7-macos-arm64
-xattr -d com.apple.quarantine mypan-v3.1.7-macos-arm64
-./mypan-v3.1.7-macos-arm64 --listen 0.0.0.0:5211 --data-dir ~/mypan/data
+chmod +x mypan-v3.1.8-macos-arm64
+xattr -d com.apple.quarantine mypan-v3.1.8-macos-arm64
+./mypan-v3.1.8-macos-arm64 --listen 0.0.0.0:5211 --data-dir ~/mypan/data
 ```
 
 数据（数据库、日志、STRM 输出）默认落在可执行文件同级的 `data` 与 `strm` 目录，建议用

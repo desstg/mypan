@@ -1055,6 +1055,41 @@ func (r *javMovieRepo) MarkHasLTX(ctx context.Context, movieID string) error {
 	return nil
 }
 
+// LTXFlags 批量回答「这几个 id 里哪些有 LTX 链接」。
+//
+// 一次 `IN (...)` 查询，不逐条问：搜索时这批 id 最多能到几百条（见
+// searchMaxPages × searchUpstreamPageSize），逐条查在 NAS 的慢盘上是几百次往返。
+//
+// 返回的 map **只含 has_ltx=1 的那些**（调用方拿 `flags[id]` 判，缺键即 false），
+// 这样参数里那些不存在的 id 不会被误判成「有」。
+func (r *javMovieRepo) LTXFlags(ctx context.Context, movieIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(movieIDs))
+	ids := make([]string, 0, len(movieIDs))
+	for _, id := range movieIDs {
+		if v := strings.TrimSpace(id); v != "" {
+			ids = append(ids, v)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := r.db.read.QueryContext(ctx,
+		`SELECT id FROM jav_movies WHERE has_ltx = 1 AND id IN (`+placeholders(len(ids))+`)`,
+		stringsToAny(ids)...)
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, wrapDB(err)
+		}
+		out[id] = true
+	}
+	return out, wrapDB(rows.Err())
+}
+
 func (r *javMovieRepo) MarkLTXChecked(ctx context.Context, movieIDs []string) error {
 	if len(movieIDs) == 0 {
 		return nil

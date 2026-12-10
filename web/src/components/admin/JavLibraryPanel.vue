@@ -404,6 +404,12 @@ async function loadSearch(append = false) {
         sort: sortKey.value,
         dir: sortDir.value,
         page: searchPage.value,
+        // LTX tab：搜索也只在「有 LTX 链接的影片」里搜。
+        //
+        // 不带这个的话，在 LTX 页搜「三上悠亜」会列出她**全部**作品，其中大部分
+        // 根本没有 LTX 链接 —— 用户看到的就是「这一页怎么不是 LTX 页」。
+        // 判据与主列表那条 ltx=1 同一个参数、同一列（has_ltx）。
+        ltx: props.ltxOnly ? "1" : undefined,
       },
       append ? undefined : searchAbort?.signal,
     );

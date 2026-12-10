@@ -136,6 +136,14 @@ func (s *Service) searchFromSite(ctx context.Context, keyword string, p SearchPa
 		// 本页是满的 → 后面至少还有一页，让「继续加载」保持可用。
 		total++
 	}
+	// LTX tab 的搜索：官网那一页拿回来的是**全站**命中，收窄成「有 LTX 链接」。
+	//
+	// 位置在 total 算完之后、出卡之前：收窄会让这一页变少，但 total 保持官网口径
+	// —— 前端据此继续翻页，后面几页里可能还有 LTX 的。反过来（按收窄后的条数算
+	// total）会让「这一页 0 条」直接把翻页停掉，漏掉第 2 页的 LTX 片。
+	if p.LTXOnly {
+		movies = s.narrowToLTX(ctx, movies)
+	}
 	return SearchResult{
 		Items:  s.rankCards(ctx, movies),
 		Total:  total,
@@ -144,6 +152,40 @@ func (s *Service) searchFromSite(ctx context.Context, keyword string, p SearchPa
 		Notice: siteSearchNotice,
 	}, true
 }
+
+// narrowToLTX 把上游/官网拿回来的影片收窄成「库里有 LTX 链接的那些」。
+//
+// 走 upsertSummaries + LTXFlags（与主搜索那条路同一个判据）：官网结果里那些
+// 从没进过库的片当然不会有 LTX 链接，落库之后 has_ltx=0，自然被收掉。
+//
+// 读库失败时**原样返回**：降级成「这一页给全站结果」比给一页空白好，
+// 而来源标记仍然是官网，用户看得见那行提示。
+func (s *Service) narrowToLTX(ctx context.Context, movies []javdb.Movie) []javdb.Movie {
+	if len(movies) == 0 {
+		return movies
+	}
+	local := s.upsertSummaries(ctx, movies)
+	flags, err := s.movies.LTXFlags(ctx, idsOf(local))
+	if err != nil {
+		s.logWarn("jav load ltx flags failed (site search)", "err", err)
+		return movies
+	}
+	keep := make(map[string]struct{}, len(flags))
+	for _, m := range local {
+		if m != nil && flags[m.ID] {
+			keep[m.ID] = struct{}{}
+		}
+	}
+	out := make([]javdb.Movie, 0, len(movies))
+	for _, m := range movies {
+		if _, ok := keep[m.ID]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// ————————————————————— 其它降级 —————————————————————
 
 // siteSearchTail 造一条「官网页面到底了」的结果。
 //

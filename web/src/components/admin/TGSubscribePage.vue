@@ -40,6 +40,16 @@ const TAB_JAV_SUB = "jav-sub";
 const JAV_CHILD_TABS: readonly string[] = [TAB_JAV_RANK, TAB_JAV_LIB, TAB_JAV_LTX, TAB_JAV_SUB];
 
 /**
+ * 番号搜索框**提交后能落在**的那几档。
+ *
+ * 搜索框在四个子档里都显示，但只有影库和 LTX 会消费 `javKeyword`
+ * （榜单读的是上游榜单、订阅读的是订阅表，两者都顶不住关键词）。
+ * 所以「提交后去哪一档」得看当前在哪 —— 以前这里硬编码影库，
+ * 于是 LTX 页里一敲回车就整页跳走，搜索范围也从「LTX 全集」退回「影库全集」。
+ */
+const JAV_SEARCH_RESULT_TABS: readonly string[] = [TAB_JAV_LIB, TAB_JAV_LTX];
+
+/**
  * 番号功能是否可见。
  *
  * 读的是「番号相关设置」里的开关，默认为真 —— 拿不到配置时也按可见处理：
@@ -189,8 +199,17 @@ function submitJavSearch() {
   if (kw) javList.value = null;
   javKeyword.value = kw;
   javSearchType.value = javType.value;
-  // 提交后切到影库 —— 搜索结果就落在那里。
-  if (kw && activeTab.value !== TAB_JAV_LIB) void setActiveTab(TAB_JAV_LIB);
+  // 提交后落在「能展示搜索结果的那一档」。
+  //
+  // 以前这里硬编码了影库：在 LTX 页里敲回车（或点详情里的演员/标签）就会
+  // 整页跳到影库，URL 也跟着变成 ?tab=jav-lib —— 用户看到的是「LTX 页一搜
+  // 就自己切回影库」，刷新/后退也回不去。而 LTX 页自己带 ltx=1，
+  // 只要留在原地，搜出来的就是 LTX 全集里的那部分。
+  //
+  // 只有榜单 / 订阅这两档不消费 javKeyword（一个读上游榜单、一个读订阅表），
+  // 从那里搜索才需要落到影库。
+  if (!kw || JAV_SEARCH_RESULT_TABS.includes(activeTab.value)) return;
+  void setActiveTab(TAB_JAV_LIB);
 }
 
 function clearJavSearch() {
@@ -383,8 +402,9 @@ async function toggleJavListSubscribe(list: { id: string; name: string }) {
 /**
  * 点详情里的演员 → 按这个名字搜。
  *
- * 搜索状态在页面这一层（搜索框就在 Tab 栏上），所以由这里改写它，
- * 再切到影库页 —— 那里就是搜索结果的落点。
+ * 搜索状态在页面这一层（搜索框就在 Tab 栏上），所以由这里改写它；
+ * 落在哪一档由 submitJavSearch 判 —— 在 LTX 页里点演员就留在 LTX 页搜
+ * （搜出来的只是这位演员**有 LTX 链接**的那部分），在榜单/订阅里点才去影库。
  */
 function searchJavActor(name: string) {
   javTag.value = "";
@@ -604,7 +624,7 @@ onMounted(async () => {
 
     <TGSubscribedPanel v-if="activeTab === TAB_SUBSCRIBED" @changed="onChanged" />
 
-    <!-- 番号三档。影库那一档同时承担搜索结果 —— 搜索框提交后就切到这里。 -->
+    <!-- 番号三档。影库与 LTX 都承担搜索结果 —— 搜索框提交后落在**当前那一档**。 -->
     <JavRankPanel
       v-else-if="activeTab === TAB_JAV_RANK"
       :subscribed-keys="javSubscribedKeys"
@@ -635,7 +655,7 @@ onMounted(async () => {
     <JavLibraryPanel
       v-else-if="activeTab === TAB_JAV_LTX"
       ltx-only
-      :keyword="''"
+      :keyword="javKeyword"
       :search-type="javSearchType"
       :tag="''"
       :subscribed-keys="javSubscribedKeys"

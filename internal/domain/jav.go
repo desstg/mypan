@@ -636,6 +636,14 @@ type JavMovieRepository interface {
 	// 一起看，SQL 写不出来；而列表页按它筛，不沉淀就永远是「打开一次算一次」。
 	MarkHasLTX(ctx context.Context, movieID string) error
 
+	// LTXFlags 批量回答「这几个 id 里哪些有 LTX 链接」，返回 id → 有没有。
+	//
+	// 给**搜索**用（jav.SearchParams.LTXOnly）：搜索是在内存里过滤一批
+	// 上游结果，逐部去查 has_ltx 会变成几百次查询，所以一次批量取回。
+	// 判据与列表那条 `has_ltx = 1` 同列 —— 两处各算各的就会出现
+	// 「LTX tab 列得出、在里面搜同一条却搜不到」。
+	LTXFlags(ctx context.Context, movieIDs []string) (map[string]bool, error)
+
 	// PendingDetailMovieIDs 取「**从没抓过详情**」的影片 id（raw_json 为空），
 	// 最近碰过的优先。给后台详情回填循环用（见 jav/loops.go 的 detailBackfillLoop）。
 	//

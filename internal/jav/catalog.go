@@ -43,6 +43,13 @@ type SearchParams struct {
 	Sort string
 	Dir  string
 	Page int
+	// LTXOnly 把搜索范围限制在**有 LTX 链接的影片**里（LTX tab 的搜索框）。
+	//
+	// 与 JavMovieFilter.LTXOnly 是同一个语义、同一个列（has_ltx）。为什么搜索也要
+	// 带它：LTX tab 与影库是同一个组件，搜索框只有一个；不带上这个条件的话，
+	// 在 LTX tab 里搜「三上悠亜」会列出她**全部**作品，其中大部分根本没有 LTX
+	// 链接 —— 用户看到的就是「这一页不是 LTX 页」。
+	LTXOnly bool
 }
 
 // searchPerPage 是**本地分页**的页大小，与源码一致。
@@ -174,6 +181,18 @@ func (s *Service) Search(ctx context.Context, p SearchParams) (SearchResult, err
 	local := s.upsertSummaries(ctx, all)
 	local = s.filterSearchResults(ctx, local, p)
 	local = sortSearchResults(local, p)
+
+	// LTX tab 的搜索：再收一道「只留有 LTX 链接的」。
+	//
+	// 位置在**过滤排序之后、分页之前**，这样 total 与分页都是收窄后的口径 ——
+	// 放到分页之后就会得到「这一页 3 条、total 说 500」。
+	//
+	// 判据走库里的 has_ltx 列（与影库/LTX tab 那条 list 是同一列，见迁移 0060），
+	// 不在这里拿磁链现算：一条片可能只有「评论区里被判定为 LTX」的分享，
+	// 那种在 jav_magnets 里没有行，现算必然漏。
+	if p.LTXOnly {
+		local = s.filterLTXOnly(ctx, local)
+	}
 
 	total := len(local)
 	start := (p.Page - 1) * searchPerPage
@@ -314,6 +333,48 @@ func (s *Service) filterSearchResults(ctx context.Context, movies []*domain.JavM
 	return out
 }
 
+// filterLTXOnly 把一批影片收窄成「有 LTX 链接的那几部」。
+//
+// 判据只有一个：`jav_movies.has_ltx = 1`。
+//
+// 为什么不在这里拿 jav_magnets 现算：LTX 链接有三个来源 ——
+// LTX 资源库（`source='ltx'` 有行）、磁链表里名字带 LTX 的、以及**评论区**里
+// 被 quality.LTXMarked 判中的分享。最后那一种**库里根本没有行**（评论是打开
+// 详情页时现解析的），现算必然漏掉一大片。所以写库那一刻就把结论落在 has_ltx 上
+// （见 saveMagnet / commentMagnets / MarkHasLTX），这里只读那一列。
+//
+// 查询失败时**原样返回**（宁可在 LTX 页里多给几条，也不要因为一次读库失败
+// 让整个搜索空掉）：这个 tab 的主列表走的是另一条 SQL，那里才是权威。
+func (s *Service) filterLTXOnly(ctx context.Context, movies []*domain.JavMovie) []*domain.JavMovie {
+	if len(movies) == 0 {
+		return movies
+	}
+	flags, err := s.movies.LTXFlags(ctx, idsOf(movies))
+	if err != nil {
+		// 读库失败就原样放行 —— 见上面的说明。
+		s.logWarn("jav load ltx flags failed", "err", err)
+		return movies
+	}
+	kept := make([]*domain.JavMovie, 0, len(movies))
+	for _, m := range movies {
+		if m != nil && flags[m.ID] {
+			kept = append(kept, m)
+		}
+	}
+	return kept
+}
+
+// idsOf 取影片 id 列表（filterLTXOnly 用）。
+func idsOf(movies []*domain.JavMovie) []string {
+	out := make([]string, 0, len(movies))
+	for _, m := range movies {
+		if m != nil && strings.TrimSpace(m.ID) != "" {
+			out = append(out, m.ID)
+		}
+	}
+	return out
+}
+
 // searchTypeFilter 把界面的类别档位映射成库里的 type 值。
 func searchTypeFilter(filter string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(filter)) {
@@ -363,6 +424,9 @@ func (s *Service) searchLocal(ctx context.Context, keyword string, p SearchParam
 		Sort:    "recent",
 		Limit:   searchPerPage,
 		Offset:  (p.Page - 1) * searchPerPage,
+		// LTX tab 的搜索：回落也必须留在同一个范围内 ——
+		// 否则上游一挂，用户就在 LTX 页里看到全库的搜索结果。
+		LTXOnly: p.LTXOnly,
 	})
 	if err != nil {
 		return SearchResult{}, err

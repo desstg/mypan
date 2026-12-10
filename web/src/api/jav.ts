@@ -153,6 +153,14 @@ export function searchJav(params: {
   sort?: string;
   dir?: string;
   page?: number;
+  /**
+   * 只在这批「有 LTX 链接的影片」里搜（LTX tab 那个搜索框）。
+   *
+   * 与 fetchJavLocalMovies 的 `ltx` 是同一个参数名、同一个语义（后端落在
+   * has_ltx 那一列上）—— 所以 LTX 页里搜出来的永远是 LTX 页的那批片，
+   * 不会因为搜索突然扩大到全库。
+   */
+  ltx?: string;
 }, signal?: AbortSignal) {
   return http.get<JavSearchResult>(
     `${BASE}/search${q({
@@ -163,6 +171,7 @@ export function searchJav(params: {
       sort: params.sort,
       dir: params.dir,
       page: params.page,
+      ltx: params.ltx,
     })}`,
     undefined,
     signal,

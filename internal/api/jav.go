@@ -226,6 +226,9 @@ func (h *Handler) javSearch(w http.ResponseWriter, r *http.Request) {
 		Sort:    q.Get("sort"),
 		Dir:     q.Get("dir"),
 		Page:    queryIntDefault(r, "page", 1),
+		// ltx=1：只在这批「有 LTX 链接的影片」里搜（LTX tab 那个搜索框）。
+		// 与 /movies?ltx=1 同一个参数名、同一个语义，前端两处传的是同一个值。
+		LTXOnly: q.Get("ltx") != "",
 	})
 	if err != nil {
 		writeErr(w, err)
