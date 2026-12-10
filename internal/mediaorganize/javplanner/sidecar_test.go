@@ -1846,3 +1846,76 @@ func TestSidecarRenamesVideoWithLTXMark(t *testing.T) {
 		})
 	}
 }
+
+// TestSidecarMixedDirOnlyMatchingVideoIsRenamed 钉住「一份侧车不许把整个目录串成一部片」。
+//
+// 2026-12-10 用户实测的形态：`mypan影库/番号临时` 这个**平铺积累**的下载目录里躺着
+// 4 部**不同**的片，而侧车只有 `SSIS-926.json` 一份。旧行为是判据 1「只有一份侧车
+// → 它管这个目录里的所有视频」，于是四部片全被当成 SSIS-926 的分片、按体积编 cd：
+//
+//	SSIS-926-LTX.mp4    → SSIS-926-cd1.mp4     （23.61GB，最大）
+//	98T@JUL-695_LTX.mp4 → SSIS-926-cd2.mp4
+//	98T@IPX-428_LTX.mp4 → SSIS-926-cd3.mp4
+//	98T@IPX-530_LTX.mp4 → SSIS-926-cd4.mp4
+//
+// 四个文件还被一起塞进 `SSIS-926/`，后续刮削会把它们当成同一部片的 4 个版本。
+//
+// 现在判据 1 先看视频名里的番号：抽得出、且与这份侧车不是同一部 → 不归它。
+// 抽不出的（`manko.fun.mp4`）才按「唯一的侧车」兜底。
+//
+// ⚠️ 这条**不削弱**另外两种情况，它们各有独立用例：
+//   - 多分片（`part-a.mp4` / `part-b.mp4` 都抽不出番号）：TestSidecarMultiPartNumbering
+//     仍要编 cd1/cd2 —— 那才是真的分片；
+//   - 名字里没番号（`manko.fun.mp4`）：仍归给唯一的侧车。
+func TestSidecarMixedDirOnlyMatchingVideoIsRenamed(t *testing.T) {
+	fs := newFakeFS()
+	const root = "/root"
+	fs.add(root, "SSIS-926.json", 3776, false)
+	fs.add(root, "SSIS-926-LTX.mp4", 24177*mb, false)
+	fs.add(root, "98T@JUL-695_LTX.mp4", 8008*mb, false)
+	fs.add(root, "98T@IPX-428_LTX.mp4", 6932*mb, false)
+	fs.add(root, "98T@IPX-530_LTX.mp4", 5325*mb, false)
+	target := fs.add(root, "整理库", 0, true)
+
+	plan := buildPlanWith(t, fs, root, target, seedConfig())
+
+	// 1) 绝不能出现 cd 编号 —— 这四部不是同一部片的分片。
+	for _, a := range actionsFor(plan, stageRename) {
+		if strings.Contains(a.TargetName, "-cd") {
+			t.Errorf("不同番号的片不该被编 cd：%s → %s", a.SourceName, a.TargetName)
+		}
+	}
+
+	// 2) 只有番号与侧车一致的那一个被改名。
+	var renamed []string
+	for _, a := range actionsFor(plan, stageRename) {
+		renamed = append(renamed, a.SourceName)
+	}
+	if len(renamed) != 1 || renamed[0] != "SSIS-926-LTX.mp4" {
+		t.Errorf("只该改 SSIS-926-LTX.mp4，got %v", renamed)
+	}
+
+	// 3) 另外三个进 Skipped，且原因里两边的番号都点出来 ——
+	//    用户看预览时才知道该把 json 挪走还是把视频挪走。
+	if len(plan.Skipped) != 3 {
+		t.Fatalf("应当跳过 3 个，got %d：%v", len(plan.Skipped), plan.Skipped)
+	}
+	foundReason := false
+	for _, s := range plan.Skipped {
+		reason, _ := s["reason"].(string)
+		if strings.Contains(reason, "SSIS-926") && strings.Contains(reason, "不是同一部片") {
+			foundReason = true
+			break
+		}
+	}
+	if !foundReason {
+		t.Errorf("Skipped 的原因应当说清「只有一份侧车 X，而这个是另一部片」，got %v", plan.Skipped)
+	}
+
+	// 4) 那三个也不该被塞进 SSIS-926 目录。
+	for _, a := range actionsFor(plan, stageMoveIn) {
+		if a.SourceName == "98T@IPX-530_LTX.mp4" && a.TargetName == "SSIS-926" {
+			t.Errorf("别的片不该被移进 SSIS-926：%+v", a)
+		}
+	}
+}

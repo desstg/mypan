@@ -266,13 +266,14 @@ func (b *builder) renameBySidecar(dirID string) {
 		}
 		entry, ok := b.ownerFor(dirID, f)
 		if !ok {
-			// 这个目录有多份侧车，而这个名字里认不出番号 —— 没有任何信息能判定
-			// 它属于哪一份。**一律不动**，并如实报给用户：宁可漏整理一部，
+			// 没有归属。**一律不动**，并如实报给用户：宁可漏整理一部，
 			// 也不要靠猜把两部片串成一部。
+			//
+			// 具体成因有三种（见 skipReason）：只有一份侧车但这是别的片、
+			// 只有一份侧车但名字认不出番号、有多份侧车但名字认不出番号。
 			b.plan.Skipped = append(b.plan.Skipped, map[string]any{
-				"name": f.Name,
-				"reason": "该目录有多份侧车，但这个名字里认不出番号 —— " +
-					"无法判断它属于哪一份，保持原样",
+				"name":   f.Name,
+				"reason": b.skipReason(dirID, f),
 			})
 			continue
 		}

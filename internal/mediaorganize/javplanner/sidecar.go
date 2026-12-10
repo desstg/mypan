@@ -255,8 +255,15 @@ func (b *builder) stationFor(dirID string, entry sidecarEntry, tokens []string) 
 //
 // 三条判据，顺序固定：
 //
-//  1. **该目录只有一份侧车 → 就是它。** 种子目录的常态（一份 json 管一层），
+//  1. **该目录只有一份侧车 → 一般就是它。** 种子目录的常态（一份 json 管一层），
 //     也让「视频名里没有番号」的那种仍然认得出来（`manko.fun.mp4`）。
+//
+//     但这一条**不能无条件生效**（2026-12-10 修）：`番号临时` 这种平铺积累的
+//     下载目录里，常见「只有一份 json + 好几部不同的片」。无条件归它的话，那几部
+//     片会被当成同一部片的多个分片，全部编成 `-cd1/-cd2/...` 并塞进同一个番号目录
+//     （实测 `SSIS-926.json` 配上 IPX-530/IPX-428/JUL-695 三个视频，四个文件全变成
+//     `SSIS-926-cd1..cd4.mp4`）。所以这里先从视频名抽番号：**抽得出、且与这份侧车
+//     不是同一部 → 不归它**；抽不出（`manko.fun.mp4`）才按「唯一的侧车」兜底。
 //  2. **多份 → 从视频文件名里抽番号来配。** 发布组的名字再乱也基本带着番号：
 //     实测 `www.98T.la@ABF-179@BVPP1XdfBVPP4X(STD)_apo8_iris2_watermusk.mp4`
 //     抽出 `ABF-179`（走 javrules.ExtractCode，与设置页试跑、与整理同一个识别）。
@@ -266,6 +273,12 @@ func (b *builder) stationFor(dirID string, entry sidecarEntry, tokens []string) 
 //     也不要靠猜把两部片串成一部。
 func (b *builder) ownerFor(dirID string, f ScannedFile) (sidecarEntry, bool) {
 	if entry, ok := b.sidecars.sole(dirID); ok {
+		// 判据 1 的收紧（见上面的注释）：名字里写着**另一部片**的番号时不归它。
+		// 抽不出番号的仍归它 —— 那是 `manko.fun.mp4` 那种，唯一侧车是它唯一的线索。
+		if code := javrules.ExtractCodeWithBrands(f.Name, b.cnBrands); strings.TrimSpace(code) != "" &&
+			!sameNumber(entry.Number, code) {
+			return sidecarEntry{}, false
+		}
 		return entry, true
 	}
 	code := javrules.ExtractCodeWithBrands(f.Name, b.cnBrands)
@@ -278,6 +291,27 @@ func (b *builder) ownerFor(dirID string, f ScannedFile) (sidecarEntry, bool) {
 		}
 	}
 	return sidecarEntry{}, false
+}
+
+// skipReason 说明「这个视频为什么没有归属」。
+//
+// 两种 false 的成因完全不同，提示也该不同 —— 用户看预览时要知道**该挪 json 还是挪视频**：
+//   - 只有一份侧车、而这个名字里是另一部片的番号 → 两边的番号都写出来，
+//     告诉他「这两样不是一部片」；
+//   - 只有一份侧车、而名字里认不出番号 → 说明仅凭名字没法定；
+//   - 有多份侧车、名字里认不出番号 → 信息本身不存在，只能保持原样。
+func (b *builder) skipReason(dirID string, f ScannedFile) string {
+	code := strings.TrimSpace(javrules.ExtractCodeWithBrands(f.Name, b.cnBrands))
+	if sole, ok := b.sidecars.sole(dirID); ok {
+		if code == "" {
+			return "该目录只有一份侧车「" + sole.Number + "」，但这个文件名里认不出番号 —— " +
+				"无法判断它是不是这一部，保持原样"
+		}
+		return "该目录只有一份侧车「" + sole.Number + "」，而这个文件的番号是「" + code + "」—— " +
+			"不是同一部片，不按这份侧车改名（要整理它，请把它和它自己的侧车放进独立目录）"
+	}
+	return "该目录有多份侧车，但这个名字里认不出番号 —— " +
+		"无法判断它属于哪一份，保持原样"
 }
 
 // sameNumber 比较两个番号是否指同一部作品。
