@@ -275,19 +275,21 @@ const SORTS = [
  *
  * 与影库那组 chips 只差一档：多了「加入日期」（`created_at` = 首次见到这部片）。
  *
- * 方向直接写进选项文案里 —— 下拉没有「再点一下翻转」那种手势，
- * 只把 ↑↓ 摆在旁边的话，人看不出当前到底是正序还是倒序。
+ * 文案只留「名字 + 箭头」，**不写括号说明**（用户 2026-12-10 明确要求）：
+ * 下拉的触发按钮只有两百来像素，「加入日期 ↓（最近加入）」会折成两行、
+ * 把一行高度撑成三行；而 ↓/↑ 本身已经说明方向，括号里那些话在菜单里
+ * 每种排序都占一行，纯属噪音。
  *
  * 值用 `key:dir` 拼成一个字符串（AppSelect 只吃字符串 value），
  * 落到 sortKey / sortDir 这一对再发给后端（请求参数是分开的两个）。
  */
 const LTX_SORT_OPTIONS = [
-  { value: "created_at:desc", label: "加入日期 ↓（最近加入）" },
-  { value: "created_at:asc", label: "加入日期 ↑（最早加入）" },
-  { value: "release_date:desc", label: "上映日期 ↓（最新上映）" },
-  { value: "release_date:asc", label: "上映日期 ↑（最早上映）" },
-  { value: "score:desc", label: "评分 ↓（高分在前）" },
-  { value: "score:asc", label: "评分 ↑（低分在前）" },
+  { value: "created_at:desc", label: "加入日期 ↓" },
+  { value: "created_at:asc", label: "加入日期 ↑" },
+  { value: "release_date:desc", label: "上映日期 ↓" },
+  { value: "release_date:asc", label: "上映日期 ↑" },
+  { value: "score:desc", label: "评分 ↓" },
+  { value: "score:asc", label: "评分 ↑" },
   { value: "relevance", label: "相关度" },
 ];
 
@@ -861,12 +863,14 @@ defineExpose({ reload });
         @update:model-value="onFilterChange"
       />
       <!-- LTX 页：排序用下拉（比 chips 多一档「加入日期」，四颗 chip 在手机上放不下）。
+           宽度与上面「筛选 / 年份」那两个下拉对齐（都是 130px）——
+           文案最长「加入日期 ↓」六个字，130px 装得下，再宽只是留白。
            影库页保持原来那组 chips，一个像素都不动。 -->
       <AppSelect
         v-if="ltxOnly"
         v-model="ltxSortValue"
         :options="LTX_SORT_OPTIONS"
-        style="width: 190px"
+        style="width: 130px"
         @update:model-value="onLtxSortChange"
       />
       <div v-else class="jav-sort-chips">
