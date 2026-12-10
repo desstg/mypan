@@ -470,6 +470,17 @@ func sortSearchResults(movies []*domain.JavMovie, p SearchParams) []*domain.JavM
 			}
 			return out[i].ReleaseDate > out[j].ReleaseDate
 		})
+	case "created_at":
+		// 「加入日期」。`CreatedAt` 只在**从库里读出来的记录**上有值
+		// （searchLTXLocal 那条路整批都来自 movies.List，所以一定有）；
+		// 上游刚 upsert 出来的摘要有可能是零值，那种情况下它们会一起沉到最后，
+		// 不会插在正常记录中间。
+		sort.SliceStable(out, func(i, j int) bool {
+			if p.Dir == "asc" {
+				return out[i].CreatedAt.Before(out[j].CreatedAt)
+			}
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		})
 	}
 	return out
 }

@@ -268,6 +268,17 @@ func javMovieOrder(f domain.JavMovieFilter) string {
 		return ` ORDER BY (score IS NULL OR score = 0), score ` + dir + `, release_date DESC`
 	case "release_date":
 		return ` ORDER BY (release_date = ''), release_date ` + dir + `, id DESC`
+	case "created_at":
+		// 「加入日期」= `created_at`，也就是**首次见到这部片**的时间
+		// （Upsert 刻意不用 INSERT OR REPLACE，就是为了不把它重置，见 Upsert 那段注释）。
+		//
+		// 它和 updated_at 不是一回事：`recent`（默认档）读的是 updated_at，
+		// 后台补简介 / 补侧车 / 回写字段都会把它推到现在 —— 想「最近加入的排最前」
+		// 必须用 created_at，用 updated_at 会变成「最近被后台动过的排最前」。
+		//
+		// 次级键用 id 同向：同一批落库（榜单一次写一整页）往往同秒，
+		// 没有它翻页时顺序会在两次请求间跳动。
+		return ` ORDER BY created_at ` + dir + `, id ` + dir
 	default:
 		return ` ORDER BY updated_at DESC, id DESC`
 	}

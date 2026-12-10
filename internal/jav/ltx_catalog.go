@@ -82,11 +82,28 @@ type ltxCatalogResult struct {
 // 当成错误处理就是每 10 分钟一条 warn，纯噪音。
 var errLTXNotConfigured = errors.New("LTX 未配置：需要先在设置里填 trawl 地址")
 
-// LTXCatalogStep 处理目录的一页。
+// LTXCatalogStep 处理目录的一页（按当前扫描线推进）。
 //
 // 抽成导出方法是给「手动跑一页」用的（设置页那个测试按钮/排查时用）；
 // 后台循环也调它，行为完全一致。
 func (s *Service) LTXCatalogStep(ctx context.Context) (ltxCatalogResult, error) {
+	return s.LTXCatalogStepAt(ctx, s.ltxCatalogProgress(), true)
+}
+
+// LTXCatalogStepAt 处理目录里**指定偏移**的那一页。
+//
+// advance=false 表示**不推进扫描线** —— 给「每轮先扫一遍目录头部」用：
+// 头部那一页只是去捞新条目，扫描线该往前走还是得往前走。
+//
+// 为什么要单独开这个口子（2026-12-10）：站点的新条目是加在目录**最前面**的
+// （`/api/items` 按最新在前），而深度扫描的扫描线是从头往后单调推进、
+// 走到 `total` 才归零。站点当时有 7572 条、每轮推进 150 条 —— 要 50 轮
+// （十几个小时到一天多，取决于被用户活动打断多少次）才回头看一眼头部。
+// 表现就是「LTX 页很多天没有新内容」，可站点天天在加。
+//
+// 所以现在每轮的第一页固定取 offset 0（见 ltxCatalogRound），只写库、
+// 不动扫描线；代价是这一页里已有的片会被重复 upsert 一次（几十毫秒）。
+func (s *Service) LTXCatalogStepAt(ctx context.Context, offset int, advance bool) (ltxCatalogResult, error) {
 	// 单测会注入假目录（testLTXCatalog），那时不需要真客户端。
 	var client *ltx.Client
 	if s.testLTXCatalog == nil {
@@ -104,7 +121,6 @@ func (s *Service) LTXCatalogStep(ctx context.Context) (ltxCatalogResult, error) 
 	if client == nil && s.testLTXCatalog == nil {
 		return ltxCatalogResult{}, errLTXNotConfigured
 	}
-	offset := s.ltxCatalogProgress()
 
 	res, err := s.ltxCatalogPage(ctx, client, offset, ltxCatalogPageSize)
 	if err != nil {
@@ -143,7 +159,11 @@ func (s *Service) LTXCatalogStep(ctx context.Context) (ltxCatalogResult, error) 
 		out.Done = true
 		next = 0
 	}
-	s.setLTXCatalogProgress(ctx, next)
+	// advance=false（扫头部那一页）**不写扫描线**：它只是去捞新条目，
+	// 不该把深度扫描的进度搅乱。
+	if advance {
+		s.setLTXCatalogProgress(ctx, next)
+	}
 	return out, nil
 }
 
@@ -276,10 +296,32 @@ func (s *Service) ltxCatalogLoop(ctx context.Context) {
 	}
 }
 
-// ltxCatalogRound 跑一轮（最多 ltxCatalogPagesPerRound 页）。
+// ltxCatalogRound 跑一轮：**先看一眼目录头部，再推进深度线**。
+//
+// 页数预算仍是 ltxCatalogPagesPerRound 页，但第 1 页与后面几页的分工不同：
+//
+//	第 1 页 → 固定 offset 0，取目录**最新**的那 50 条（不推进扫描线）
+//	第 2 页起 → 按扫描线往后推进（补历史库）
+//
+// 为什么要这样（2026-12-10）：站点的新条目是加在目录**最前面**的，
+// 而扫描线是从头往后单调推进、走到 total 才归零。站点 7572 条、
+// 每轮推进 150 条 —— 要 50 轮（十几个小时到一天多，还常被用户活动打断）
+// 才轮到看一眼头部，表现就是「LTX 页很多天没有新内容」，可站点天天在加。
+//
+// 头部那一页会重复写已有的片（一次 upsert 几十毫秒），代价远小于「看不到新片」。
 func (s *Service) ltxCatalogRound(ctx context.Context) error {
 	deadline := time.Now().Add(ltxCatalogBudget)
-	for page := 0; page < ltxCatalogPagesPerRound; page++ {
+
+	// 第 1 页：目录头部（最新加入的条目）。不推进扫描线。
+	if s.ltxCatalogIdle() {
+		if _, err := s.runCatalogPage(ctx, 0, false); err != nil {
+			return err
+		}
+	}
+
+	// 余下预算推进深度线。页与页之间仍隔 ltxCatalogTick（60 秒）——
+	// 这条 2026-12-03 定下的规矩不变：别把 trawl 那一个浏览器池占满。
+	for page := 1; page < ltxCatalogPagesPerRound; page++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -289,38 +331,49 @@ func (s *Service) ltxCatalogRound(ctx context.Context) error {
 		if !s.ltxCatalogIdle() {
 			return nil
 		}
-
-		res, err := s.LTXCatalogStep(ctx)
-		if err != nil {
-			// 没配 trawl：安静跳过（这是默认状态，不是故障）。
-			if errors.Is(err, errLTXNotConfigured) {
-				return nil
-			}
-			// 限流与「过人机验证失败」都**不算错误**：它们在告诉你「现在别打」，
-			// 上一轮歇一会儿再来就是。当成错误只会把日志刷满。
-			var rl *ltx.ErrRateLimited
-			switch {
-			case errors.As(err, &rl):
-				s.logInfo("jav ltx catalog paused by rate limit", "retry_after", rl.RetryAfter)
-				return nil
-			case errors.Is(err, ltx.ErrNeedVerify):
-				s.logInfo("jav ltx catalog paused: need verify")
-				return nil
-			}
-			return err
-		}
-		s.logInfo("jav ltx catalog page", "offset", res.Offset, "total", res.Total,
-			"items", res.Items, "confirmed", res.Confirmed, "created", res.Created, "links", res.Links)
-		if res.Done {
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(ltxCatalogTick):
 		}
+
+		stop, err := s.runCatalogPage(ctx, s.ltxCatalogProgress(), true)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
+		}
 	}
 	return nil
+}
+
+// runCatalogPage 取一页、落库、记日志。
+//
+// stop 表示这一轮该就此收手：到底了 / 没配 trawl / 被限流 / 需要重新过盾。
+func (s *Service) runCatalogPage(ctx context.Context, offset int, advance bool) (bool, error) {
+	res, err := s.LTXCatalogStepAt(ctx, offset, advance)
+	if err != nil {
+		// 没配 trawl：安静跳过（这是默认状态，不是故障）。
+		if errors.Is(err, errLTXNotConfigured) {
+			return true, nil
+		}
+		// 限流与「过人机验证失败」都**不算错误**：它们在告诉你「现在别打」，
+		// 上一轮歇一会儿再来就是。当成错误只会把日志刷满。
+		var rl *ltx.ErrRateLimited
+		switch {
+		case errors.As(err, &rl):
+			s.logInfo("jav ltx catalog paused by rate limit", "retry_after", rl.RetryAfter)
+			return true, nil
+		case errors.Is(err, ltx.ErrNeedVerify):
+			s.logInfo("jav ltx catalog paused: need verify")
+			return true, nil
+		}
+		return true, err
+	}
+	s.logInfo("jav ltx catalog page", "offset", res.Offset, "total", res.Total,
+		"items", res.Items, "confirmed", res.Confirmed, "created", res.Created, "links", res.Links)
+	return res.Done, nil
 }
 
 // ltxCatalogIdle 判断「现在该不该跑目录」。

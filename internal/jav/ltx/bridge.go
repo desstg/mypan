@@ -157,19 +157,93 @@ func (t *trawlClient) ensure() error {
 	if err := t.post("/sessions/"+trawlSession+"/scrape", map[string]any{"url": t.siteURL + "/"}, &nav); err != nil {
 		return err
 	}
-	// 用页面状态确认「真的进去了」：Turnstile 没过时 #app 不会变成 ready。
-	var state struct {
+
+	// 2.5) 18+ 免责对话框（2026-12-10 站点改版后新增的那道门）。
+	//
+	// 站点现在首次打开会弹一个 `<dialog class="gate">`「Disclaimer /
+	// I am 18+ · Enter」，此时页面正文只有 5KB、`#app` 上没有 ready ——
+	// 所有 API 一律回 403「请先完成人机验证」（reason=verify）。
+	//
+	// 点掉它只做一件事：往 localStorage 写 `ltx.disclaimer`。**主应用要
+	// 重新加载一次才会渲染**，所以点过之后必须再 scrape 一次；否则页面
+	// 永远停在那个对话框上，probe 永远拿不到 ready（这就是 2026-12-10
+	// 之前「LTX 页很多天没有新内容」的全部原因）。
+	//
+	// 这不是「绕过验证」：18+ 只是一个前端同意框，真正的 Turnstile 之后
+	// 照常要过（trawl 的 tier 4 负责）。这里做的事与真人用户在浏览器里点
+	// 那颗「I am 18+ · Enter」完全同一件。
+	// 探不到 gate 不算失败：老版本站点没有它，页面结构再变也可能问不出来。
+	// 真正有没有进去由下面那次 probe 判，别在这里武断报死。
+	if dismissed, gerr := t.dismissAgeGate(); gerr == nil && dismissed {
+		if err := t.post("/sessions/"+trawlSession+"/scrape", map[string]any{"url": t.siteURL + "/"}, &nav); err != nil {
+			return err
+		}
+	}
+
+	// 3) 用页面状态确认「真的进去了」：Turnstile 没过时 #app 不会变成 ready。
+	//
+	// **必须轮询**：重新加载之后主应用要渲染一会儿（实测 3~5 秒才把 #app
+	// 标成 ready），只问一次会在页面还是空壳时报出假的「人机验证未通过」。
+	// 12 × 1.5s ≈ 18 秒，比一次 scrape 的过盾时间还短，不会把会话拖住太久。
+	const (
+		probeAttempts = 12
+		probeInterval = 1500 * time.Millisecond
+	)
+	probe := `JSON.stringify({ready: !!(document.getElementById('app')||{}).className?.includes?.('ready'), title: document.title})`
+	for attempt := 0; attempt < probeAttempts; attempt++ {
+		var state struct {
+			Value string `json:"value"`
+		}
+		if err := t.post("/sessions/"+trawlSession+"/eval", map[string]any{"expression": probe, "maxTimeout": 60000}, &state); err != nil {
+			return err
+		}
+		if strings.Contains(state.Value, `"ready":true`) {
+			t.ready = true
+			return nil
+		}
+		if attempt < probeAttempts-1 {
+			time.Sleep(probeInterval)
+		}
+	}
+	return ErrNeedVerify
+}
+
+// ageGateScript 点掉站点的 18+ 免责对话框。
+//
+// 返回 {gate: 有没有这个框, dismissed: 点没点, text: 那颗按钮的文字}。
+// 按钮按「文字里含 18」挑，挑不到就退回第一颗 —— 站点换语言时（English /
+// 中文切换）按钮文字会变，但「18」这个数字两种语言里都在。
+const ageGateScript = `(async () => {
+  const gate = document.querySelector('dialog.gate') || document.querySelector('.gate');
+  if (!gate) return JSON.stringify({ gate: false, dismissed: false });
+  const btns = Array.from(gate.querySelectorAll('button'));
+  const enter = btns.find(b => /18/.test(b.innerText || '')) || btns[0];
+  if (!enter) return JSON.stringify({ gate: true, dismissed: false });
+  enter.click();
+  await new Promise(r => setTimeout(r, 600));
+  return JSON.stringify({ gate: true, dismissed: true, text: (enter.innerText || '').trim() });
+})()`
+
+// dismissAgeGate 执行 ageGateScript，返回「是否点掉了那个 18+ 框」。
+func (t *trawlClient) dismissAgeGate() (bool, error) {
+	var out struct {
 		Value string `json:"value"`
 	}
-	probe := `JSON.stringify({ready: !!(document.getElementById('app')||{}).className?.includes?.('ready'), title: document.title})`
-	if err := t.post("/sessions/"+trawlSession+"/eval", map[string]any{"expression": probe, "maxTimeout": 60000}, &state); err != nil {
-		return err
+	if err := t.post("/sessions/"+trawlSession+"/eval", map[string]any{
+		"expression": ageGateScript,
+		"maxTimeout": 30000,
+	}, &out); err != nil {
+		return false, err
 	}
-	if !strings.Contains(state.Value, `"ready":true`) {
-		return ErrNeedVerify
+	var state struct {
+		Gate      bool   `json:"gate"`
+		Dismissed bool   `json:"dismissed"`
+		Text      string `json:"text"`
 	}
-	t.ready = true
-	return nil
+	if err := json.Unmarshal([]byte(out.Value), &state); err != nil {
+		return false, fmt.Errorf("18+ 框探测返回的不是预期 JSON: %w（%s）", err, truncate(out.Value, 160))
+	}
+	return state.Dismissed, nil
 }
 
 // evalJSON 在页面里跑一段 JS（返回 JSON 字符串），解到 out。

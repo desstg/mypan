@@ -249,3 +249,47 @@ func TestLTXCatalogIdleRespectsUserActivity(t *testing.T) {
 		t.Error("用户刚活动过，不该抢 trawl")
 	}
 }
+
+// TestLTXCatalogHeadPageDoesNotAdvanceProgress 钉住「头部那一页不动扫描线」。
+//
+// 2026-12-10 的改动：每轮第一页固定扫目录**头部**（offset 0）去捞新条目，
+// 剩下的页才推进深度线。站点的新条目加在目录最前面，而扫描线是从头往后
+// 单调推进、走到 total 才归零 —— 站点 7572 条、每轮 150 条，要 50 轮才轮到
+// 看一眼头部，表现就是「LTX 页很多天没有新内容」。
+//
+// 这条用例同时钉住两件事：
+//   - 头部那一页**不许写扫描线**（写了会把深度扫描拽回 0，历史库永远补不完）；
+//   - 头部那一页是真入库（不是空转）。
+func TestLTXCatalogHeadPageDoesNotAdvanceProgress(t *testing.T) {
+	f := newCatalogFixture(t)
+	ctx := context.Background()
+	f.svc.setLTXCatalogProgress(ctx, 500)
+
+	var offsets []int
+	f.svc.testLTXCatalog = func(_ context.Context, off, _ int) (ltx.QueryResult, error) {
+		offsets = append(offsets, off)
+		return ltx.QueryResult{Total: 2000, Items: []ltx.Item{mkItem("NEW-001", "新片")}}, nil
+	}
+
+	// 头部那一页：offset 0，不推进。
+	if _, err := f.svc.runCatalogPage(ctx, 0, false); err != nil {
+		t.Fatalf("头部页: %v", err)
+	}
+	if got := f.svc.ltxCatalogProgress(); got != 500 {
+		t.Errorf("头部页不该改扫描线，got %d（原来 500）", got)
+	}
+	if m, err := f.svc.movies.GetByNumber(ctx, "NEW-001"); err != nil || m == nil {
+		t.Errorf("头部页应当把新片入库: %v", err)
+	}
+
+	// 深度那一页：按扫描线取，并往后推进（这一页只给了 1 条 → 500+1）。
+	if _, err := f.svc.runCatalogPage(ctx, 500, true); err != nil {
+		t.Fatalf("深度页: %v", err)
+	}
+	if len(offsets) != 2 || offsets[0] != 0 || offsets[1] != 500 {
+		t.Errorf("应当先 offset=0 再 offset=500，got %v", offsets)
+	}
+	if got := f.svc.ltxCatalogProgress(); got != 501 {
+		t.Errorf("深度页应当推进到 501，got %d", got)
+	}
+}
