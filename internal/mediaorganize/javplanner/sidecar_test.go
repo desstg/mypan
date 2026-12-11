@@ -1847,6 +1847,93 @@ func TestSidecarRenamesVideoWithLTXMark(t *testing.T) {
 	}
 }
 
+// TestSidecarUnifiesLTXMark 钉住「有侧车那条路也把 LTX 统一成 -LTX」（2026-12-11）。
+//
+// 用户的要求：`_LTX` 与 `-LTX` 两种写法要统一成 `-LTX`，**有没有 json 都一样**。
+// 无 json 的那半在 javrules.TestRenameFilenameUnifiesLTXMark；这条管有 json 这半。
+//
+// 关键接缝在 `parseSidecarName` → `quality.ParseJavFileName`：侧车名若是
+// `SSIS-926_LTX.json`（别的项目或分享者写的），归一之前会把番号读成
+// `SSIS-926_LTX` —— 视频抽出的番号是 `SSIS-926`，两边一比就「不是同一部片」，
+// 于是视频被跳过、json 也带着下划线漂在那里。
+func TestSidecarUnifiesLTXMark(t *testing.T) {
+	cases := []struct {
+		name    string
+		sidecar string
+		video   string
+		wantDir string
+		wantNam []string
+	}{
+		{
+			name:    "视频名带下划线，侧车标准",
+			sidecar: "SSIS-926-LTX.json",
+			video:   "SSIS-926_LTX.mp4",
+			wantDir: "SSIS-926",
+			wantNam: []string{"SSIS-926-LTX.mp4"},
+		},
+		{
+			name:    "两边都带下划线",
+			sidecar: "SSIS-926_LTX.json",
+			video:   "SSIS-926_LTX.mp4",
+			wantDir: "SSIS-926",
+			// 视频与 json 都要变成 -LTX：侧车名是下一轮的索引，两边必须对得上。
+			wantNam: []string{"SSIS-926-LTX.mp4", "SSIS-926-LTX.json"},
+		},
+		{
+			name:    "两边都标准（幂等，不该有动作）",
+			sidecar: "SSIS-926-LTX.json",
+			video:   "SSIS-926-LTX.mp4",
+			wantDir: "SSIS-926",
+			wantNam: nil,
+		},
+		{
+			name:    "下划线 UC 被 LTX 吸收、中字保留",
+			sidecar: "IPX-680_UC_LTX.json",
+			video:   "IPX-680_UC_LTX.mp4",
+			wantDir: "IPX-680",
+			wantNam: []string{"IPX-680-LTX-C.mp4", "IPX-680-LTX-C.json"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fs := newFakeFS()
+			const root = "/root"
+			fs.add(root, c.sidecar, 3776, false)
+			fs.add(root, c.video, 24177*mb, false)
+			target := fs.add(root, "整理库", 0, true)
+
+			plan := buildPlanWith(t, fs, root, target, seedConfig())
+
+			if len(plan.Skipped) != 0 {
+				t.Fatalf("不该跳过任何文件，got %v", plan.Skipped)
+			}
+			var got []string
+			for _, a := range actionsFor(plan, stageRename) {
+				got = append(got, a.TargetName)
+			}
+			if len(got) != len(c.wantNam) {
+				t.Fatalf("改名动作 = %v，期望 %v", got, c.wantNam)
+			}
+			for i := range got {
+				if got[i] != c.wantNam[i] {
+					t.Errorf("改名结果 = %v，期望 %v", got, c.wantNam)
+					break
+				}
+			}
+			// 目录名只用番号，不带任何标记。
+			var dirs []string
+			for _, a := range actionsFor(plan, stageMoveIn) {
+				if a.Kind == moplan.ActionKindEnsureDir {
+					dirs = append(dirs, a.TargetName)
+				}
+			}
+			if len(dirs) != 1 || dirs[0] != c.wantDir {
+				t.Errorf("建的目录 = %v，期望 [%s]", dirs, c.wantDir)
+			}
+		})
+	}
+}
+
 // TestSidecarMixedDirOnlyMatchingVideoIsRenamed 钉住「一份侧车不许把整个目录串成一部片」。
 //
 // 2026-12-10 用户实测的形态：`mypan影库/番号临时` 这个**平铺积累**的下载目录里躺着

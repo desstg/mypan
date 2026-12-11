@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"litepan/internal/jav/quality"
 )
 
 // 本文件是规则引擎的核心：番号识别 / 改名 / 分类。
@@ -532,6 +534,20 @@ func rename(name string, rules Rules, tr *trace) string {
 	if withHyphen, ok := NormalizeCNHyphenWithBrands(finalStem, brands); ok {
 		tr.add("国内番号补连字符")
 		finalStem = withHyphen
+	}
+
+	// LTX 标记统一成标准后缀 `-LTX`（2026-12-11）。
+	//
+	// 无侧车这条路**不做标准番号命名**（那是有 json 时 `BuildJavFileName` 的活），
+	// 只按上面的清理规则收拾字符。但 `_LTX` / `.LTX` / `451LTX` 这些形态会原样留下 ——
+	// 于是同一部片在库里有两种名字（`SSIS-926_LTX.mp4` 与 `SSIS-926-LTX.mp4`），
+	// 媒体服务器按名字配对时对不上，用户也看不出是同一种标记。
+	//
+	// 只做“把标记的写法归一”，不改名的其它部分：番号、`-U`、`-C`、`-4K` 一个字不动，
+	// 也不去补番号里没有的标记。
+	if normalized, changed := quality.NormalizeLTXMark(finalStem); changed {
+		tr.add("LTX 标记统一成 -LTX")
+		finalStem = normalized
 	}
 
 	// 扩展名本身保持原样大小写：播放器与媒体服务器按扩展名识别类型，

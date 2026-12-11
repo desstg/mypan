@@ -165,11 +165,69 @@ func TestRenameFilenameIdempotent(t *testing.T) {
 		"abp-123.mkv",
 		"普通家庭录像.mp4",
 		"FC2PPV-1234567 无码.mp4",
+		// LTX 那几种形态也必须幂等（归一过就不该再动）。
+		"SSIS-926_LTX.mp4",
+		"SSIS-926-LTX.mp4",
+		"IPX-680_U_LTX.mp4",
+		"98T@IPX-530_LTX.mp4",
 	} {
 		once := RenameFilename(src, r)
 		twice := RenameFilename(once, r)
 		if once != twice {
 			t.Errorf("不幂等：%q → %q → %q", src, once, twice)
+		}
+	}
+}
+
+// TestRenameFilenameUnifiesLTXMark 钉住「无侧车那条路也把 LTX 标记统一成 -LTX」。
+//
+// 用户 2026-12-11 的要求：同一部片库里有 `_LTX` 与 `-LTX` 两种写法，要统一成 `-LTX`；
+// **有没有 json 都一样**。这条用例管「没有 json」那一半（有 json 的那半走
+// BuildJavFileName，见 javplanner 的 TestSidecarUnifiesLTXMark）。
+//
+// 另外钉住两件事，它们是同一次对话里明确下来的口径：
+//   - `-LTX` 是 `-U` 的加强版（水印写着「LTX破解」），所以 `U` 段被它吸收，
+//     `_U_LTX` / `-U-LTX` / `LTX-U` 都收敛成 `-LTX`；
+//   - `C`（中字）是另一个维度，**不吸收** —— `-LTX-C` 是合法的输出形态。
+func TestRenameFilenameUnifiesLTXMark(t *testing.T) {
+	r := Normalize(Rules{})
+	// 用户在「删除字符」里填了 `98T@` —— 用户截图里那批名字就带这个前缀。
+	withPrefix := Normalize(Rules{JunkChars: []string{"98T@"}})
+
+	cases := []struct{ src, want string }{
+		// 用户截图里那四个（加了 98T@ 删除规则之后）
+		{"98T@IPX-530_LTX.mp4", "IPX-530-LTX.mp4"},
+		{"98T@IPX-428_LTX.mp4", "IPX-428-LTX.mp4"},
+		{"98T@JUL-695_LTX.mp4", "JUL-695-LTX.mp4"},
+		{"SSIS-926-LTX.mp4", "SSIS-926-LTX.mp4"}, // 本来标准，不动
+		// `【】` 是内置的删除符号，`98T@` 靠用户规则一起去掉
+		{"【98T@】IPX-530_LTX.mp4", "IPX-530-LTX.mp4"},
+	}
+	for _, c := range cases {
+		if got := RenameFilename(c.src, withPrefix); got != c.want {
+			t.Errorf("RenameFilename(%q) = %q, 期望 %q", c.src, got, c.want)
+		}
+	}
+
+	cases2 := []struct{ src, want string }{
+		{"SSIS-926_LTX.mp4", "SSIS-926-LTX.mp4"},
+		{"SSIS-926.LTX.mp4", "SSIS-926-LTX.mp4"},
+		{"SSIS-926_LTX 中文字幕.mp4", "SSIS-926-LTX.mp4"},
+		{"PPPD-451LTX.mp4", "PPPD-451-LTX.mp4"},
+		// U 被 LTX 吸收
+		{"IPX-680_U_LTX.mp4", "IPX-680-LTX.mp4"},
+		{"IPX-680-U-LTX.mp4", "IPX-680-LTX.mp4"},
+		{"IPX-680_UC_LTX.mp4", "IPX-680-LTX-C.mp4"},
+		{"IPX-680_LTX-U.mp4", "IPX-680-LTX.mp4"},
+		// C 不吸收
+		{"IPX-680_LTX-C.mp4", "IPX-680-LTX-C.mp4"},
+		{"IPX-680_C_LTX.mp4", "IPX-680_C-LTX.mp4"},
+		// 没有标记：一个字都不动（除了既有的清理规则）
+		{"ABC-123.mp4", "ABC-123.mp4"},
+	}
+	for _, c := range cases2 {
+		if got := RenameFilename(c.src, r); got != c.want {
+			t.Errorf("RenameFilename(%q) = %q, 期望 %q", c.src, got, c.want)
 		}
 	}
 }

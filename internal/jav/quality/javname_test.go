@@ -259,3 +259,107 @@ func mustStrip(t *testing.T, stem string) string {
 	}
 	return out
 }
+
+// TestNormalizeLTXMark 钉住「LTX 标记的写法统一成 -LTX」（2026-12-11）。
+//
+// 用户报的现象：同一部片在库里有两种写法，`_LTX` 与 `-LTX` 混着来。
+// 来源是两条路上都没人管非标准形态：
+//   - 有侧车那条（BuildJavFileName）只输出标准 `-LTX`，但**读**回来的 json 名
+//     若是 `SSIS-926_LTX.json`，ParseJavFileName 会把 `SSIS-926_LTX` 整个当番号；
+//   - 无侧车那条（javrules.RenameFilename）不做标准命名，`_LTX` 原样留着。
+//
+// 这条用例钉住归一函数本身；两条路的接缝在各自的用例里。
+func TestNormalizeLTXMark(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		changed bool
+	}{
+		{"SSIS-926_LTX", "SSIS-926-LTX", true},
+		{"SSIS-926.LTX", "SSIS-926-LTX", true},
+		{"SSIS-926 LTX", "SSIS-926-LTX", true},
+		// LTX 是 -U 的加强版（水印写着「LTX破解」），左右两侧的 U 段都被它吸收。
+		// 与写入端的 Marks.Canonical()（-U-LTX → -LTX）同一条口径。
+		{"SSIS-926_LTX-U", "SSIS-926-LTX", true},
+		{"SSIS-926-U-LTX", "SSIS-926-LTX", true},
+		{"SSIS-926_U_LTX", "SSIS-926-LTX", true},
+		// UC 里的 U 被吸收、C 保留 —— 中字是另一个维度。
+		{"SSIS-926_UC_LTX", "SSIS-926-LTX-C", true},
+		{"SSIS-926-LTX-UC", "SSIS-926-LTX-C", true},
+		{"IPX-680_LTX-C", "IPX-680-LTX-C", true},
+		{"SSIS-926_C_LTX", "SSIS-926_C-LTX", true},
+		{"PPPD-451LTX", "PPPD-451-LTX", true},
+		{"98T@IPX-530_LTX", "98T@IPX-530-LTX", true},
+		{"ssis-926_ltx", "ssis-926-LTX", true},                   // 小写也认（输出统一大写）
+		{"MISM-305_LTX_restored", "MISM-305-LTX_restored", true}, // 后一截不动
+		// 已经是标准形态：原样、且告诉调用方没动过（幂等靠这个）。
+		{"SSIS-926-LTX", "SSIS-926-LTX", false},
+		{"SSIS-926-LTX-C", "SSIS-926-LTX-C", false},
+		{"SSIS-926-LTX-4K", "SSIS-926-LTX-4K", false},
+		// 没有这个标记。
+		{"SSIS-926", "SSIS-926", false},
+		{"", "", false},
+		// 连写的不是独立 token：`XLTX` / `LTXHD` 里那三个字母属于词的一部分。
+		{"XLTX-001", "XLTX-001", false},
+		{"LTXHD-001", "LTXHD-001", false},
+	}
+	for _, c := range cases {
+		got, changed := NormalizeLTXMark(c.in)
+		if got != c.want || changed != c.changed {
+			t.Errorf("NormalizeLTXMark(%q) = (%q, %v)，期望 (%q, %v)",
+				c.in, got, changed, c.want, c.changed)
+		}
+	}
+
+	// 幂等：归一之后再归一，不该再产生动作。整理要能反复跑。
+	for _, c := range cases {
+		once, _ := NormalizeLTXMark(c.in)
+		twice, changed := NormalizeLTXMark(once)
+		if twice != once || changed {
+			t.Errorf("不幂等：%q → %q → %q（changed=%v）", c.in, once, twice, changed)
+		}
+	}
+}
+
+// TestParseJavFileNameNormalizesLTX 钉住「非标准 LTX 写法也能认出番号 + 标记」。
+//
+// 这是有侧车那条路的关键接缝：侧车名常是 `SSIS-926_LTX.json`（别的项目或分享者
+// 写的），归一之前 ParseJavFileName 会把番号读成 `SSIS-926_LTX` —— 上行搜索搜不到，
+// 整理那边还会因为它与视频抽出的 `SSIS-926` 对不上，误判成「不是同一部片」。
+func TestParseJavFileNameNormalizesLTX(t *testing.T) {
+	cases := []struct {
+		in     string
+		number string
+		ltx    bool
+	}{
+		{"SSIS-926_LTX", "SSIS-926", true},
+		{"SSIS-926-LTX", "SSIS-926", true},
+		{"SSIS-926.LTX", "SSIS-926", true},
+		{"IPX-680_LTX-U", "IPX-680", true}, // LTX 吸收 U
+		{"IPX-680_U_LTX", "IPX-680", true}, // 同上，U 在左边也吸收
+		{"IPX-680_u_ltx", "IPX-680", true},
+		{"SSIS-926", "SSIS-926", false},
+	}
+	for _, c := range cases {
+		number, marks, ok := ParseJavFileName(c.in)
+		if !ok || number != c.number || marks.LTX != c.ltx {
+			t.Errorf("ParseJavFileName(%q) = (%q, LTX=%v, %v)，期望 (%q, LTX=%v, true)",
+				c.in, number, marks.LTX, ok, c.number, c.ltx)
+		}
+	}
+
+	// 原名里带 `_LTX` 与带 `-LTX` 必须拆出**完全一样**的番号与标记 ——
+	// 那正是「统一」这件事的定义。
+	for _, pair := range [][2]string{
+		{"SSIS-926_LTX", "SSIS-926-LTX"},
+		{"IPX-680_LTX-C", "IPX-680-LTX-C"},
+		{"PPPD-451LTX", "PPPD-451-LTX"},
+	} {
+		a, ma, oka := ParseJavFileName(pair[0])
+		b, mb, okb := ParseJavFileName(pair[1])
+		if !oka || !okb || a != b || ma != mb {
+			t.Errorf("%q 与 %q 应当拆出相同结果，got (%q,%+v,%v) vs (%q,%+v,%v)",
+				pair[0], pair[1], a, ma, oka, b, mb, okb)
+		}
+	}
+}

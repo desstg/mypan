@@ -1577,21 +1577,24 @@ func javScrapeMarks(stem string) quality.Marks {
 			out.Subtitle = out.Subtitle || marks.Subtitle
 			out.FourK = out.FourK || marks.FourK
 		}
-		// 原样认不出任何标记时，再试一次**把末尾的下划线标记段改成连字符**的形态。
+		// 再试一次**把末尾的下划线标记段改成连字符**的形态，结果取并集。
 		//
 		// 这一条治的是另一类真样本：分享者把质量段写成下划线（`IPX-680_U`、
 		// `IPX-680_4K`、`IPX-680_UC_4K`），而 `ParseJavFileName` 只吃 `-U` / `-4K`
 		// 那套**标准命名**的连字符形态。剥掉 `_LTX` 之后正好剩下这种名字
 		// （`IPX-680_U_LTX` → `IPX-680_U`），于是标记整片丢失。
 		//
-		// 只在**一个标记都没认出来**时才走这一步：认出来了说明名字已经是能读的
-		// 形态，再拿改过的串去猜只会引入噪声。而「本来就没标记」（`IPX-680`）
-		// 走这一步也不变 —— 末尾没有标记段就原样返回。
-		if out == (quality.Marks{}) {
-			if fixed := normalizeTrailingMarkSeps(cand); fixed != cand {
-				if _, marks, ok := quality.ParseJavFileName(fixed); ok {
-					out.Uncensored, out.Subtitle, out.FourK = marks.Uncensored, marks.Subtitle, marks.FourK
-				}
+		// ⚠️ 原先只在「一个标记都没认出来」时才走这一步，那会漏掉**认了一半**的形态：
+		// `IPX-680_U_4K` 直接拆能认出 `4K`（末尾那截是连字符无关的），于是条件不成立，
+		// 而 `U` 就这么丢了 —— 实测 `IPX-680_U_4K_LTX` 只出 FourK、不出 Uncensored。
+		// 现在无条件试一次并取并集：归一形态是从**同一个名字**机械转换来的，
+		// 只会多认它自己写着的标记，不会凭空造。而「本来就没标记」（`IPX-680`）
+		// 走这一步也不变 —— 末尾没有标记段时 normalizeTrailingMarkSeps 原样返回。
+		if fixed := normalizeTrailingMarkSeps(cand); fixed != cand {
+			if _, marks, ok := quality.ParseJavFileName(fixed); ok {
+				out.Uncensored = out.Uncensored || marks.Uncensored
+				out.Subtitle = out.Subtitle || marks.Subtitle
+				out.FourK = out.FourK || marks.FourK
 			}
 		}
 	}
