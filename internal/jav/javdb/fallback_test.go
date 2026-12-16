@@ -26,7 +26,7 @@ func TestAPIFallsBackToDirectWhenProxyFails(t *testing.T) {
 	defer srv.Close()
 
 	// 127.0.0.1:1 上没有任何服务：任何一次代理连接都会立刻失败。
-	c, err := New(Options{APIBase: srv.URL, Retries: 1, ProxyURL: "http://127.0.0.1:1"})
+	c, err := New(Options{APIBase: srv.URL, Retries: 1, ProxyURL: "http://127.0.0.1:1", DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestAPIKeepsProxyWhenUpstreamAnswers(t *testing.T) {
 	}))
 	defer proxy.Close()
 
-	c, err := New(Options{APIBase: direct.URL, Retries: 1, ProxyURL: proxy.URL})
+	c, err := New(Options{APIBase: direct.URL, Retries: 1, ProxyURL: proxy.URL, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestAPIUsesProxyFirstWhenConfigured(t *testing.T) {
 	}))
 	defer proxy.Close()
 
-	c, err := New(Options{APIBase: direct.URL, Retries: 1, ProxyURL: proxy.URL})
+	c, err := New(Options{APIBase: direct.URL, Retries: 1, ProxyURL: proxy.URL, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -1,21 +1,20 @@
 // Package javdb 是 JAVDB 移动端 API 的客户端。
 //
-// 签名算法、设备信息、接口参数都逆向自官方 App（原 Java/JS 实现见
-// test/javdb-center 的 javdb/client.py 与 JavdbBuddy.user.js）。
-//
-// 两件事让它比别的抓取客户端更容易坏：
-//   - 请求要带一个按秒计算、用硬编码 SECRET 做 MD5 的签名，官方一旦轮换 SECRET
-//     整个客户端立刻全废，而且报错是 403 不是「签名过期」；
+// 接口参数与签名协议逆向自官方 App 的抓包与重算（见 v2.go 顶部说明）：
+//   - 2026-12 起请求签名换成 **X-JD v2**（每台设备登记后拿 device_id/secret，
+//     请求带 4 个 x-jd-* 头，HMAC-SHA256 签 8 行 canonical）。旧的
+//     `jdSignature`（md5）已被上游全端点拒绝，统一回 `UpgradeRequired`；
+//   - 账号密码登录强制**图形验证码**：先 POST /v1/auth/captcha 拿图片与
+//     captcha_key，再把 captcha_key + 用户输入随 /v1/sessions 一起提交；
 //   - 域名会被墙，官方有多个镜像节点，用户得能自己换。
 //
-// 所以 Signature 单独导出并被测试钉死格式，节点列表做成配置项。
+// 设备凭据由客户端自动登记（POST /api/v2/devices），并通过 Options.OnDeviceRegistered
+// 交给上层持久化 —— 重建客户端时带上已存的凭据就不必重新登记。
 package javdb
 
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,30 +27,8 @@ import (
 	"time"
 )
 
-// secret / salt 提取自原脚本 jbBuildSignature()。
-//
-// 官方轮换它的时候这里必须同步更新，否则所有请求都会 403。
-// TestSignatureFormat 会钉住它的格式，改动时至少能立刻看到测试红了。
-const (
-	secret = "71cf27bb3c0bcdf207b64abecddc970098c7421ee7203b9cdae54478478a199e" +
-		"7d5a6e1a57691123c1a931c057842fb73ba3b3c83bcd69c17ccf174081e3d8aa"
-	salt = "lpw6vgqzsp"
-)
-
 // maxBodyBytes 限制响应读取量，防止上游异常返回超大体时吃满内存。
 const maxBodyBytes = 16 << 20
-
-// 设备信息：伪装成官方 iOS App。登录接口要带上这一串。
-var device = map[string]string{
-	"device_uuid":        "04b9534d-5118-53de-9f87-2ddded77111e",
-	"device_name":        "iPhone",
-	"device_model":       "iPhone",
-	"platform":           "ios",
-	"system_version":     "17.4",
-	"app_version":        "official",
-	"app_version_number": "1.9.29",
-	"app_channel":        "official",
-}
 
 // defaultSiteBase 是 JAVDB **官网**的默认地址（与 API 域名不是一回事）。
 //
@@ -90,14 +67,23 @@ type Options struct {
 	// 用途只有一个：提醒人去把设置里的官网地址改成能用的那个，
 	// 否则之后每次请求都要先打一次废地址。传 nil 表示只兜底、不通知。
 	OnMirrorFallback func(from, to string)
+	// DeviceID / DeviceSecret 是 X-JD v2 的设备凭据（POST /api/v2/devices 的返回）。
+	// 为空时客户端会在第一次请求前自动登记一对，并通过 OnDeviceRegistered 回调交给上层保存。
+	DeviceID     string
+	DeviceSecret string
+	// OnDeviceRegistered 在设备自动登记/重新登记成功后回调。
+	// 上层应把它写进持久化设置：否则每次重建客户端都会重新登记一台「新设备」。
+	OnDeviceRegistered func(deviceID, deviceSecret string)
 }
 
 // Client 是 JAVDB 客户端。可安全并发使用。
 type Client struct {
 	apiBase  string
 	siteBase string
-	http     *http.Client
-	direct   *http.Client
+	// registerURL 是设备登记地址：{apiBase 的 scheme://host}/api/v2/devices。
+	registerURL string
+	http        *http.Client
+	direct      *http.Client
 	// hasProxy 记「用户显式配了代理」。官网那条路要靠它决定**先用直连还是先用代理**
 	// —— 官网是按 IP 地区封人的，代理出口在国外时直连反而才是通的那条。
 	hasProxy    bool
@@ -126,6 +112,13 @@ type Client struct {
 	// mirrorMu / mirrorWarned 是「镜像兜底」日志的去重表（见 htmlpages.go）。
 	mirrorMu     sync.Mutex
 	mirrorWarned map[string]struct{}
+
+	// X-JD v2 设备凭据。deviceMu 保护读写；registerMu 让并发请求只登记一次。
+	deviceMu           sync.RWMutex
+	deviceID           string
+	deviceSecret       string
+	registerMu         sync.Mutex
+	onDeviceRegistered func(deviceID, deviceSecret string)
 }
 
 // New 构造客户端。
@@ -177,9 +170,17 @@ func New(opts Options) (*Client, error) {
 		IdleConnTimeout:     30 * time.Second,
 	}
 
+	// 设备登记打在「源站」上：生产 APIBase 形如 https://apidd.spthgb.com/api，
+	// 登记地址是 https://apidd.spthgb.com/api/v2/devices。
+	registerURL := ""
+	if u, perr := url.Parse(base); perr == nil && u.Scheme != "" && u.Host != "" {
+		registerURL = u.Scheme + "://" + u.Host + v2DevicePath
+	}
+
 	return &Client{
-		apiBase:  base,
-		siteBase: siteBase,
+		apiBase:     base,
+		siteBase:    siteBase,
+		registerURL: registerURL,
 		http: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -201,14 +202,17 @@ func New(opts Options) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		},
-		minInterval:      opts.MinInterval,
-		retries:          max(opts.Retries, 1),
-		hasProxy:         strings.TrimSpace(opts.ProxyURL) != "",
-		token:            NormalizeToken(opts.Token),
-		onAuthError:      opts.OnAuthError,
-		onAuthOK:         opts.OnAuthOK,
-		onMirrorFallback: opts.OnMirrorFallback,
-		now:              time.Now,
+		minInterval:        opts.MinInterval,
+		retries:            max(opts.Retries, 1),
+		hasProxy:           strings.TrimSpace(opts.ProxyURL) != "",
+		token:              NormalizeToken(opts.Token),
+		onAuthError:        opts.OnAuthError,
+		onAuthOK:           opts.OnAuthOK,
+		onMirrorFallback:   opts.OnMirrorFallback,
+		deviceID:           strings.TrimSpace(opts.DeviceID),
+		deviceSecret:       strings.TrimSpace(opts.DeviceSecret),
+		onDeviceRegistered: opts.OnDeviceRegistered,
+		now:                time.Now,
 	}, nil
 }
 
@@ -281,16 +285,6 @@ func (c *Client) LastUsedAt() time.Time {
 	return c.lastReq
 }
 
-// Signature 生成 jdSignature 请求头。
-//
-// 格式 `{秒级时间戳}.{salt}.{md5(时间戳+secret)}`，逐字照搬原脚本。
-// 时间戳用的是**秒**，所以同一个秒内的多次请求签名相同 —— 这是原样保留的行为。
-func (c *Client) Signature() string {
-	ts := strconv.FormatInt(c.now().Unix(), 10)
-	sum := md5.Sum([]byte(ts + secret))
-	return ts + "." + salt + "." + hex.EncodeToString(sum[:])
-}
-
 // APIError 是 API 层错误，带服务端返回的 message。
 type APIError struct {
 	Status  int
@@ -310,15 +304,189 @@ func (e *APIError) Error() string {
 // ErrNoToken 表示这个接口需要登录。
 var ErrNoToken = &APIError{Status: 401, Message: "该接口需要登录 token，请先在「番号相关设置 → 数据源」里登录或填 Token"}
 
-// request 发一次请求并解 JSON，带限流与重试。
-func (c *Client) request(ctx context.Context, method, path string, params url.Values, extraHeaders map[string]string) (json.RawMessage, error) {
-	if params == nil {
-		params = url.Values{}
+// DeviceCredentials 返回当前使用的 X-JD v2 设备凭据（未登记时为空串）。测试与诊断用。
+func (c *Client) DeviceCredentials() (deviceID, deviceSecret string) {
+	c.deviceMu.RLock()
+	defer c.deviceMu.RUnlock()
+	return c.deviceID, c.deviceSecret
+}
+
+// ensureDevice 返回可用的设备凭据；没有就先登记一台。
+func (c *Client) ensureDevice(ctx context.Context) (string, string, error) {
+	c.deviceMu.RLock()
+	id, secret := c.deviceID, c.deviceSecret
+	c.deviceMu.RUnlock()
+	if id != "" && secret != "" {
+		return id, secret, nil
 	}
+	return c.registerDevice(ctx, false)
+}
+
+// refreshDevice 强制重新登记（收到 DeviceExpired / InvalidAppKey / InvalidSignature 时用）。
+func (c *Client) refreshDevice(ctx context.Context) error {
+	_, _, err := c.registerDevice(ctx, true)
+	return err
+}
+
+// registerDevice 向 POST /api/v2/devices 登记一台设备，拿回 device_id + device_secret。
+//
+// 登记请求与业务请求的 canonical 同形，区别只在最后一行的「凭据标识」：
+// 登记用 App 内置的 X-JD-Key 与其内置密钥；业务请求用登记得到的 device_id 与 secret。
+// force=false 时若发现已有凭据（例如并发请求里别人刚登记完）就直接复用。
+func (c *Client) registerDevice(ctx context.Context, force bool) (string, string, error) {
+	c.registerMu.Lock()
+	defer c.registerMu.Unlock()
+	if !force {
+		c.deviceMu.RLock()
+		id, secret := c.deviceID, c.deviceSecret
+		c.deviceMu.RUnlock()
+		if id != "" && secret != "" {
+			return id, secret, nil
+		}
+	}
+	if c.registerURL == "" {
+		return "", "", &APIError{Message: "API 地址无效，无法登记 JAVDB 设备凭据"}
+	}
+
+	body := []byte(`{"platform":"android","app_version":"official","app_version_number":"1.9.44"}`)
+	ts := strconv.FormatInt(c.now().Unix(), 10)
+	nonce, err := randomV2Nonce()
+	if err != nil {
+		return "", "", err
+	}
+	canonical := v2Canonical(http.MethodPost, v2DevicePath, "", body, ts, nonce, v2AppKeyID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.registerURL, bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("user-agent", v2UserAgent)
+	req.Header.Set("accept-language", v2AcceptLanguage)
+	req.Header.Set("connection", "keep-alive")
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("x-jd-key", v2AppKeyID)
+	req.Header.Set("x-jd-ts", ts)
+	req.Header.Set("x-jd-nonce", nonce)
+	req.Header.Set("x-jd-sign", v2Sign(v2AppHMACKey, canonical))
+
+	raw, _, err := c.do(req)
+	if err != nil {
+		return "", "", err
+	}
+	var resp struct {
+		Success int    `json:"success"`
+		Action  string `json:"action"`
+		Message string `json:"message"`
+		Data    struct {
+			DeviceID     string `json:"device_id"`
+			DeviceSecret string `json:"device_secret"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", "", &APIError{Message: "设备注册响应结构不符合预期"}
+	}
+	id, secret := strings.TrimSpace(resp.Data.DeviceID), strings.TrimSpace(resp.Data.DeviceSecret)
+	if resp.Success == 0 || id == "" || secret == "" {
+		msg := resp.Message
+		if msg == "" {
+			msg = "JAVDB 设备登记失败：没有拿到设备凭据"
+		}
+		return "", "", &APIError{Message: msg, Action: resp.Action}
+	}
+
+	c.deviceMu.Lock()
+	c.deviceID, c.deviceSecret = id, secret
+	c.deviceMu.Unlock()
+	if c.onDeviceRegistered != nil {
+		c.onDeviceRegistered(id, secret)
+	}
+	return id, secret, nil
+}
+
+// isDeviceErrorAction 报告这个 action 是否表示设备凭据不可用（需要重新登记一次）。
+func isDeviceErrorAction(action string) bool {
+	switch action {
+	case "DeviceExpired", "InvalidAppKey", "InvalidSignature":
+		return true
+	}
+	return false
+}
+
+// deviceActionOf 从一个已收到的响应体里读出 action（仅当 success=0 且属于设备类错误时返回）。
+func deviceActionOf(raw json.RawMessage) string {
+	var env struct {
+		Success int    `json:"success"`
+		Action  string `json:"action"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return ""
+	}
+	if env.Success == 0 && isDeviceErrorAction(env.Action) {
+		return env.Action
+	}
+	return ""
+}
+
+// doSigned 用当前的设备凭据签一次请求并发出（每调用一次都用新的 ts 与 nonce）。
+//
+// apiPath / rawQuery 必须与实际发出去的 URL 完全一致：它们是 canonical 的原文。
+// withAuth=false 用于验证码 / 登录这两个匿名接口（不带旧 token）。
+func (c *Client) doSigned(ctx context.Context, method, apiPath, rawQuery, fullURL string, body []byte, contentType string, withAuth bool) (json.RawMessage, error) {
+	deviceID, deviceSecret, err := c.ensureDevice(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ts := strconv.FormatInt(c.now().Unix(), 10)
+	nonce, err := randomV2Nonce()
+	if err != nil {
+		return nil, err
+	}
+	canonical := v2Canonical(method, apiPath, rawQuery, body, ts, nonce, deviceID)
+
+	var rdr io.Reader
+	if len(body) > 0 {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, rdr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("user-agent", v2UserAgent)
+	req.Header.Set("accept-language", v2AcceptLanguage)
+	req.Header.Set("connection", "keep-alive")
+	req.Header.Set("x-jd-device", deviceID)
+	req.Header.Set("x-jd-ts", ts)
+	req.Header.Set("x-jd-nonce", nonce)
+	req.Header.Set("x-jd-sign", v2Sign(deviceSecret, canonical))
+	if withAuth {
+		if token := c.Token(); token != "" {
+			req.Header.Set("authorization", "Bearer "+token)
+		}
+	}
+	if contentType != "" {
+		req.Header.Set("content-type", contentType)
+	}
+	data, _, err := c.do(req)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// request 发一次签名请求（X-JD v2），带限流、重试与设备过期自动重登记。
+//
+// params 走 query（GET 与旧的调用形态）；body 非空时为原始请求体（登录表单）。
+// 签名里的 query 必须与实际发出去的一字不差，所以用 v2EncodeQuery 自己拼。
+func (c *Client) request(ctx context.Context, method, path string, params url.Values, body []byte, contentType string, withAuth bool) (json.RawMessage, error) {
+	rawQuery := v2EncodeQuery(params)
 	full := c.apiBase + path
-	if encoded := params.Encode(); encoded != "" {
-		full += "?" + encoded
+	if rawQuery != "" {
+		full += "?" + rawQuery
 	}
+	u, err := url.Parse(full)
+	if err != nil {
+		return nil, err
+	}
+	apiPath := u.Path
 
 	var lastErr error
 	for attempt := 0; attempt < c.retries; attempt++ {
@@ -326,24 +494,28 @@ func (c *Client) request(ctx context.Context, method, path string, params url.Va
 			return nil, err
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, full, bytes.NewReader(nil))
-		if err != nil {
-			return nil, err
+		// 内层最多两轮：第一轮若报设备过期类错误，重新登记后再签一次（新 ts/nonce）。
+		for refreshed := false; ; refreshed = true {
+			raw, err := c.doSigned(ctx, method, apiPath, rawQuery, full, body, contentType, withAuth)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			if !refreshed && deviceActionOf(raw) != "" {
+				if rerr := c.refreshDevice(ctx); rerr != nil {
+					lastErr = rerr
+					break
+				}
+				continue
+			}
+			return raw, nil
 		}
-		c.applyHeaders(req, extraHeaders)
 
-		body, status, err := c.do(req)
-		if err == nil {
-			return body, nil
-		}
-		lastErr = err
-
-		// 403/401 是确定性的（签名被轮换、token 失效），重试不会变好，
+		// 403/401 是确定性的（token 失效等），重试不会变好，
 		// 只会白白多打两次外站。网络类错误才值得退避重试。
-		if ae, ok := err.(*APIError); ok && (ae.Status == http.StatusForbidden || ae.Status == http.StatusUnauthorized) {
+		if ae, ok := lastErr.(*APIError); ok && (ae.Status == http.StatusForbidden || ae.Status == http.StatusUnauthorized) {
 			return nil, ae
 		}
-		_ = status
 		if attempt < c.retries-1 {
 			select {
 			case <-ctx.Done():
@@ -353,19 +525,6 @@ func (c *Client) request(ctx context.Context, method, path string, params url.Va
 		}
 	}
 	return nil, lastErr
-}
-
-func (c *Client) applyHeaders(req *http.Request, extra map[string]string) {
-	// 这几个头是原脚本要求的，少一个都可能被判定为非官方客户端。
-	req.Header.Set("jdSignature", c.Signature())
-	req.Header.Set("user-agent", "Dart/3.5 (dart:io)")
-	req.Header.Set("accept-language", "zh-TW")
-	if token := c.Token(); token != "" {
-		req.Header.Set("authorization", "Bearer "+token)
-	}
-	for k, v := range extra {
-		req.Header.Set(k, v)
-	}
 }
 
 // do 发一次 API 请求：先走主通道（配了代理就走代理），**代理在网络层失败时换直连再打一次**。
@@ -465,7 +624,7 @@ type envelope struct {
 
 // get 发一次 GET 并取 data 段。
 func (c *Client) get(ctx context.Context, path string, params url.Values, out any) error {
-	raw, err := c.request(ctx, http.MethodGet, path, params, nil)
+	raw, err := c.request(ctx, http.MethodGet, path, params, nil, "", true)
 	if err != nil {
 		return err
 	}
@@ -473,10 +632,14 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, out an
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return &APIError{Message: "响应结构不符合预期"}
 	}
-	// success 为 0 且带 message 时按错误处理；有些接口不带 success 字段，
-	// 所以只在明确为 0 且确实有 message 时才报错。
-	if env.Success == 0 && env.Message != "" {
-		err := &APIError{Message: env.Message, Action: env.Action}
+	// success 为 0 且带 message/action 时按错误处理；有些接口不带 success 字段，
+	// 所以只在明确为 0 且确实带了错误信息时才报错。
+	if env.Success == 0 && (env.Message != "" || env.Action != "") {
+		msg := env.Message
+		if msg == "" {
+			msg = env.Action
+		}
+		err := &APIError{Message: msg, Action: env.Action}
 		// **认证失败就藏在这一支里**：HTTP 200 + success:0 + action。
 		// 不在这里上报，上层就永远不知道 token 已经废了。
 		c.reportAuthError(err)

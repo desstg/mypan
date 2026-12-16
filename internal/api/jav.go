@@ -56,20 +56,39 @@ func (h *Handler) updateJavConfig(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, view)
 }
 
-// loginJav 用账号密码换 token。
+// startJavLoginCaptcha 取一张 JAVDB 登录图形验证码（账号密码登录的第一步）。
+//
+// 2026-12 起上游登录强制图片验证码：前端点「登录」先调这里拿图片，
+// 用户看图输入后再把 captcha + challenge_id 连同账号密码 POST 给 /config/login。
+// 返回的 image 是 data URL，可直接放进 <img src>；上游的 captcha_key 留服务端。
+func (h *Handler) startJavLoginCaptcha(w http.ResponseWriter, r *http.Request) {
+	if !h.javReady(w) {
+		return
+	}
+	view, err := h.jav.StartLogin(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeOK(w, view)
+}
+
+// loginJav 用账号密码 + 图形验证码换 token（账号密码登录的第二步）。
 func (h *Handler) loginJav(w http.ResponseWriter, r *http.Request) {
 	if !h.javReady(w) {
 		return
 	}
 	var in struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username    string `json:"username"`
+		Password    string `json:"password"`
+		ChallengeID string `json:"challenge_id"`
+		Captcha     string `json:"captcha"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, err)
 		return
 	}
-	token, err := h.jav.Login(r.Context(), in.Username, in.Password)
+	token, err := h.jav.LoginWithCaptcha(r.Context(), in.ChallengeID, in.Captcha, in.Username, in.Password)
 	if err != nil {
 		writeErr(w, err)
 		return

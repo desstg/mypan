@@ -78,12 +78,18 @@ type stubJavdb struct {
 	magnetsByID   []javdb.Magnet
 	magnetByIDErr error
 	magnetCalls   []string
-	// loginErr / loginToken 给「账号密码登录」那条路用。
-	// 默认回 "tok"，封号/密码错由 loginErr 模拟。
-	loginErr   error
-	loginToken string
-	// loginCalls 记那次登录被调了几次（自动重登用例要验「没有反复撞」）。
+	// captchaErr / loginErr / loginToken 给「账号密码 + 图形验证码登录」那条路用。
+	// 验证码默认给一张假图 + key；默认回 "tok"，封号/密码错/验证码错由 loginErr 模拟。
+	captchaErr   error
+	captchaCalls int
+	loginErr     error
+	loginToken   string
+	// loginCalls 记 LoginWithCaptcha 被调了几次。
 	loginCalls int
+	// 最后一次登录提交收到的参数（验「同一个 captcha_key 原样带回」）。
+	lastLoginUsername string
+	lastCaptchaKey    string
+	lastCaptchaCode   string
 	// —— 官网 HTML 通道（未登录降级，见 htmlfallback.go）——
 	// 默认全空：调不到就当好这条路不存在，用例要验降级时自己填。
 	siteRankResult  []javdb.Movie
@@ -129,8 +135,24 @@ func (s *stubJavdb) MovieHTML(_ context.Context, movieID string) (javdb.Movie, e
 	return s.siteMovieRes, s.siteMovieErr
 }
 
-func (s *stubJavdb) Login(context.Context, string, string) (string, error) {
+func (s *stubJavdb) FetchLoginCaptcha(context.Context) (javdb.LoginCaptcha, error) {
+	s.captchaCalls++
+	if s.captchaErr != nil {
+		return javdb.LoginCaptcha{}, s.captchaErr
+	}
+	return javdb.LoginCaptcha{
+		Type:      "image",
+		Key:       "test-captcha-key-" + itoa(int64(s.captchaCalls)),
+		Image:     []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;"),
+		ExpiresIn: 300 * time.Second,
+	}, nil
+}
+
+func (s *stubJavdb) LoginWithCaptcha(_ context.Context, username, _ string, captchaKey, captcha string) (string, error) {
 	s.loginCalls++
+	s.lastLoginUsername = username
+	s.lastCaptchaKey = captchaKey
+	s.lastCaptchaCode = captcha
 	if s.loginErr != nil {
 		return "", s.loginErr
 	}

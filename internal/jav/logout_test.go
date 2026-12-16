@@ -57,8 +57,8 @@ func TestLogoutClearsCredentials(t *testing.T) {
 
 // TestLogoutStopsAutoRelogin 钉住「退出之后不会偷偷再登回去」。
 //
-// 自动重登靠的是库里的账号密码：退出把密码清了，claimRelogin 就不该再放行。
-// 否则用户点了退出、下一秒后台自己登回去 —— 那这个按钮等于没有。
+// 自动重登已经移除（登录要过图形验证码）；这里确认退出后即便又收到认证错，
+// 也不会发起任何登录/取验证码请求，状态停在未登录。
 func TestLogoutStopsAutoRelogin(t *testing.T) {
 	f := newCatalogFixture(t)
 	ctx := context.Background()
@@ -78,8 +78,8 @@ func TestLogoutStopsAutoRelogin(t *testing.T) {
 	if f.db.loginCalls != 0 {
 		t.Errorf("退出之后不该自动重登，got %d 次", f.db.loginCalls)
 	}
-	if f.svc.claimRelogin() {
-		t.Error("没有账号密码时 claimRelogin 不该放行")
+	if f.db.captchaCalls != 0 {
+		t.Errorf("退出之后不该去取验证码，got %d 次", f.db.captchaCalls)
 	}
 }
 

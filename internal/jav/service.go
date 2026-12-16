@@ -154,10 +154,13 @@ type Service struct {
 	// 后台订阅检查……），不去重就是几百次写库。记的是最后一次写进设置的内容。
 	authMu         sync.Mutex
 	lastAuthReport string
-	// reloginMu / reloginAt 是「token 失效后自动重登」的冷却。
-	// 见 login_status.go 的 maybeAutoRelogin 与 autoReloginCooldown。
-	reloginMu sync.Mutex
-	reloginAt time.Time
+	// captchaMu / captchaChallenges 是「图形验证码登录」的待提交挑战（见 login_captcha.go）。
+	//
+	// 上游的 captcha_key 必须原样带回 /v1/sessions，属于一次性挑战；这里按随机
+	// challenge_id 存在服务端，浏览器只拿图片、不碰 key。每条还记住取图用的客户端，
+	// 提交时走同一个实例（同一套设备凭据）。
+	captchaMu         sync.Mutex
+	captchaChallenges map[string]*loginCaptchaChallenge
 	// testLTXCatalog 让单测注入假的 LTX 目录分页（真实现要经 trawl + 过盾，用例里跑不起）。
 	// 见 ltx_catalog.go。
 	testLTXCatalog func(ctx context.Context, offset, limit int) (ltx.QueryResult, error)
@@ -235,7 +238,10 @@ type Service struct {
 
 // JavdbClient 是 JAVDB 客户端的切面，供测试注入。
 type JavdbClient interface {
-	Login(ctx context.Context, username, password string) (string, error)
+	// FetchLoginCaptcha 取一张登录图形验证码（含一次性 captcha_key）。
+	FetchLoginCaptcha(ctx context.Context) (javdb.LoginCaptcha, error)
+	// LoginWithCaptcha 用账号密码 + 图形验证码换 token。
+	LoginWithCaptcha(ctx context.Context, username, password, captchaKey, captcha string) (string, error)
 	Search(ctx context.Context, keyword, movieType string, page, limit int) ([]javdb.Movie, error)
 	SearchPage(ctx context.Context, keyword, movieType string, page, limit int, fromRecent bool, sortBy string) ([]javdb.Movie, error)
 	Movie(ctx context.Context, movieID string) (javdb.Movie, error)
@@ -551,6 +557,7 @@ func (s *Service) javdbClientFor(token string) (JavdbClient, error) {
 	// watch=false 用于「验证候选 token」的临时客户端：那串东西还没落库，
 	// 验不过不该把**库里现有**的登录状态改成失效（用户可能只是手抖贴错了东西）。
 	build := func(token string, watch bool) (*javdb.Client, error) {
+		deviceID, deviceSecret := s.javDeviceCredentials()
 		opts := javdb.Options{
 			Username:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)),
 			Token:       token,
@@ -560,6 +567,10 @@ func (s *Service) javdbClientFor(token string) (JavdbClient, error) {
 			MinInterval: time.Duration(s.settings.Int(settings.KeyJavMinIntervalMS)) * time.Millisecond,
 			Retries:     s.retries(),
 			ProxyURL:    s.proxyURL(),
+			// X-JD v2 设备凭据：已存就复用；没有则客户端自动登记并通过回调落库。
+			DeviceID:           deviceID,
+			DeviceSecret:       deviceSecret,
+			OnDeviceRegistered: s.persistJavDeviceCredentials,
 		}
 		if watch {
 			// 认证一失败就把登录状态写成失效 —— 见 javdb/auth.go 顶部。
@@ -594,6 +605,33 @@ func (s *Service) javdbClientFor(token string) (JavdbClient, error) {
 	}
 	s.dbClient, s.dbKey = client, key
 	return client, nil
+}
+
+// javDeviceCredentials 读已存的 X-JD v2 设备凭据（没有则返回空串）。
+func (s *Service) javDeviceCredentials() (string, string) {
+	if s.settings == nil {
+		return "", ""
+	}
+	return strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavDeviceID)),
+		strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavDeviceSecret))
+}
+
+// persistJavDeviceCredentials 是 javdb.Client 的 OnDeviceRegistered 回调：
+// 把新登记的设备凭据写进设置，重建客户端后继续复用，不必每次都登记新设备。
+func (s *Service) persistJavDeviceCredentials(deviceID, deviceSecret string) {
+	if s.settings == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.settings.UpdateSilent(ctx, map[string]string{
+		settings.KeyJavDeviceID:     deviceID,
+		settings.KeyJavDeviceSecret: deviceSecret,
+	}); err != nil {
+		s.logWarn("jav persist device credentials failed", "err", err)
+		return
+	}
+	s.logInfo("jav api device registered", "device_id", deviceID)
 }
 
 // ensureSiteClients 构造**全部**站点客户端（一次性）。

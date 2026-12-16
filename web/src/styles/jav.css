@@ -2521,3 +2521,55 @@
   .jav-del { width: 94vw; }
   .jav-del__header, .jav-del__body, .jav-del__footer { padding-inline: 18px; }
 }
+
+/* JAVDB 登录图形验证码弹窗（JavSettingsPanel 的 captcha modal）。 */
+.jav-captcha {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jav-captcha__hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-regular);
+}
+.jav-captcha__img-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 76px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  cursor: pointer;
+}
+.jav-captcha__img-btn:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+.jav-captcha__img {
+  display: block;
+  width: 200px;
+  max-width: 100%;
+  height: auto;
+  image-rendering: auto;
+  user-select: none;
+}
+.jav-captcha__placeholder {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.jav-captcha__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.jav-captcha__error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger, #dc2626);
+  word-break: break-word;
+}

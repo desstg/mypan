@@ -574,63 +574,9 @@ func (s *Service) UpdateConfig(ctx context.Context, in ConfigInput) error {
 
 // ————————————————————— 登录与探活 —————————————————————
 
-// Login 用账号密码换 token 并落库。
-func (s *Service) Login(ctx context.Context, username, password string) (string, error) {
-	if s.settings == nil {
-		return "", errNotReady()
-	}
-	if strings.TrimSpace(username) == "" {
-		username = strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername))
-	}
-	if strings.TrimSpace(password) == "" {
-		password = s.settings.StringAllowEmpty(settings.KeyJavPassword)
-	}
-	if strings.TrimSpace(username) == "" || password == "" {
-		return "", domain.Errorf(domain.CodeValidation, "请先填写 JAVDB 账号与密码")
-	}
-
-	client, err := s.javdbClient()
-	if err != nil {
-		return "", err
-	}
-	token, err := client.Login(ctx, username, password)
-	if err != nil {
-		// 登录失败原样带出上游的 message：那里写着「账号或密码错误」这类
-		// 用户能直接行动的原因，包一层反而丢信息。
-		//
-		// **封号要单独一档**：它的下一步动作不是「改密码」而是「换账号」，
-		// 混在 error 里用户会一直对着密码框试。
-		status := LoginStatusError
-		if javdb.IsBanned(err) {
-			status = LoginStatusBanned
-		}
-		_ = s.settings.UpdateSilent(ctx, map[string]string{
-			settings.KeyJavLoginStatus:    status,
-			settings.KeyJavLoginMessage:   err.Error(),
-			settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
-		})
-		s.resetAuthReport()
-		return "", upstreamErr(err)
-	}
-
-	// 登录成功顺带把账号密码一起存了 —— 用户在这一页填了它们，
-	// 就是想让它长期生效，不该要求他再点一次保存。
-	patch := map[string]string{
-		settings.KeyJavToken:          token,
-		settings.KeyJavUsername:       strings.TrimSpace(username),
-		settings.KeyJavPassword:       password,
-		settings.KeyJavLoginStatus:    LoginStatusOK,
-		settings.KeyJavLoginMessage:   "",
-		settings.KeyJavLastLoginAt:    time.Now().Format(time.RFC3339),
-		settings.KeyJavLoginCheckedAt: time.Now().Format(time.RFC3339),
-	}
-	if err := s.settings.Update(ctx, patch); err != nil {
-		return "", err
-	}
-	s.resetClientCache()
-	s.resetAuthReport()
-	return token, nil
-}
+// 账号密码登录已改为两步（图形验证码），见 login_captcha.go 的 StartLogin /
+// LoginWithCaptcha。2026-12 起上游对纯密码登录一律回 UpgradeRequired（引导升级到
+// 带验证码的新版 App），所以旧的 Service.Login 已移除。
 
 // Logout 退出登录：清掉 token 与密码，让这台实例立刻回到「匿名」状态。
 //
@@ -686,21 +632,10 @@ func (s *Service) probeJavdb(ctx context.Context, out *TestConnectionResult) {
 	token := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken))
 	username := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername))
 
-	// 配了账号密码但还没 token 时顺手登录一次：这正是用户点「测试连接」
-	// 最想确认的事，让他再去找「登录」按钮是多余的。
-	if token == "" && username != "" {
-		start := time.Now()
-		token, err := s.Login(ctx, "", "")
-		latency := time.Since(start).Milliseconds()
-		if err != nil {
-			out.Javdb = ConnectionResult{Message: "登录失败：" + err.Error(), LatencyMS: latency}
-			return
-		}
-		out.LoggedIn = true
-		out.Javdb = ConnectionResult{OK: true, Message: "登录成功", LatencyMS: latency,
-			Detail: "token " + maskSecret(token)}
-		return
-	}
+	// 以前这里会在「配了账号密码但没 token」时顺手登录一次。现在登录必须带
+	// 图形验证码，没法在探活里自动完成 —— 直接走到下面做匿名连通性探测，
+	// 并在结果里提示去点「登录」输入验证码。
+	_ = username
 
 	// 有 token 时**必须验 token**，不能再拿日榜探活。
 	//
@@ -748,14 +683,14 @@ func (s *Service) probeJavdb(ctx context.Context, out *TestConnectionResult) {
 	}
 
 	start := time.Now()
-	// 没有 token 时只能探签名与节点：日榜不需要登录、一次请求就回。
+	// 没有 token 时只能探签名、设备登记与节点：日榜不需要 token、一次请求就回。
 	_, err = client.Hot(ctx, "daily", "0")
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		out.Javdb = ConnectionResult{Message: err.Error(), LatencyMS: latency}
 		return
 	}
-	out.Javdb = ConnectionResult{OK: true, Message: "连通成功（未登录，Top250 不可用）", LatencyMS: latency}
+	out.Javdb = ConnectionResult{OK: true, Message: "连通成功（未登录，Top250 不可用）；需要登录请点「登录」并输入图形验证码", LatencyMS: latency}
 }
 
 func (s *Service) probeJavbus(ctx context.Context, out *TestConnectionResult) {
@@ -782,12 +717,16 @@ func (s *Service) TestNodes(ctx context.Context) []ConnectionResult {
 	results := make([]ConnectionResult, 0, len(nodes))
 	for _, node := range nodes {
 		start := time.Now()
+		deviceID, deviceSecret := s.javDeviceCredentials()
 		client, err := javdb.New(javdb.Options{
-			APIBase:  node.Base,
-			Token:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken)),
-			Timeout:  s.timeout(),
-			Retries:  1, // 测速场景只打一次：重试会把真实延迟盖掉
-			ProxyURL: s.proxyURL(),
+			APIBase:            node.Base,
+			Token:              strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavToken)),
+			Timeout:            s.timeout(),
+			Retries:            1, // 测速场景只打一次：重试会把真实延迟盖掉
+			ProxyURL:           s.proxyURL(),
+			DeviceID:           deviceID,
+			DeviceSecret:       deviceSecret,
+			OnDeviceRegistered: s.persistJavDeviceCredentials,
 		})
 		if err != nil {
 			results = append(results, ConnectionResult{Message: err.Error()})

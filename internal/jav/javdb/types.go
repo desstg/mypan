@@ -240,7 +240,8 @@ type ReviewsResp struct {
 
 // Session 是登录响应。
 type Session struct {
-	Token string `json:"token"`
+	Token       string `json:"token"`
+	AccessToken string `json:"access_token"`
 }
 
 // NormalizeImageURL 保留原始图片 URL。

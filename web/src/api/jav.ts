@@ -55,10 +55,30 @@ export function saveJavConfig(input: JavConfigInput) {
   return http.put<JavConfig>(`${BASE}/config`, input);
 }
 
-export function loginJav(username: string, password: string) {
+/** JAVDB 账号密码登录第一步：取一张图形验证码（image 是可直接给 <img> 用的 data URL）。 */
+export interface JavLoginCaptcha {
+  challenge_id: string;
+  image: string;
+  expires_in: number;
+}
+
+/**
+ * 取登录图形验证码。
+ *
+ * 2026-12 起 JAVDB 登录强制图片验证码：先取图，用户看清后把答案连同
+ * challenge_id 一起提交给 loginJav。上游的 captcha_key 留在服务端，这里拿不到也不需要。
+ */
+export function fetchJavLoginCaptcha() {
+  return http.post<JavLoginCaptcha>(`${BASE}/config/login/captcha`, {});
+}
+
+/** JAVDB 账号密码登录第二步：提交账号、密码与图形验证码。验证码一次性，失败要重新取图。 */
+export function loginJav(username: string, password: string, challengeId: string, captcha: string) {
   return http.post<{ ok: boolean; masked: string }>(`${BASE}/config/login`, {
     username,
     password,
+    challenge_id: challengeId,
+    captcha,
   });
 }
 
@@ -680,4 +700,3 @@ export function javImageURL(raw: string | undefined | null): string {
   if (url.startsWith("/api/") || url.startsWith("data:")) return url;
   return `/api/jav/image?url=${encodeURIComponent(url)}`;
 }
-

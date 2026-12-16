@@ -4,37 +4,56 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
-// TestSignatureFormat 钉死签名的字面格式。
+// TestV2SignatureGolden 钉死 X-JD v2 的待签串与 HMAC 结果。
 //
-// 这不是「测实现细节」。签名是整个客户端的唯一凭据：SECRET 一旦被官方轮换，
-// 所有请求都会 403，而 403 不会告诉你「签名过期了」—— 只会看起来像
-// 「网络不通」或「账号被封」。这条测试至少能在别人改到这里时立刻变红，
-// 提醒他「你正在动一个和远端约定绑死的东西」。
-//
-// 期望值是用 `printf '1700000000' + SECRET | md5sum` 独立算出来的，
-// 不是从实现里抄的 —— 抄的话这测试就恒真了。
-func TestSignatureFormat(t *testing.T) {
-	c, err := New(Options{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
+// 签名是和远端绑死的约定：上游 2026-12-15 起把旧的 jdSignature（md5）换成了
+// X-JD v2（HMAC-SHA256）。canonical 是 8 行；少一个换行、多一个末尾换行、
+// query 空格编成 + 而不是 %20、body 哈希写成空串，都会变成 InvalidSignature。
+// 期望值由独立的 Python 脚本（hmac.new(secret.encode(), canonical.encode(), sha256)）
+// 算出，不是从实现里抄的。
+func TestV2SignatureGolden(t *testing.T) {
+	deviceSecret := "4dc2f4610824efa59a5bc848e55973daf951b27205cacf35bec696b75618eb2a"
+	canonical := v2Canonical("get", "/api/v1/movies/EbQDbA/reviews", "sort_by=hotly&page=1&limit=1",
+		nil, "1797388697", "AbCdEfGhIjKlMnOpQrStUv12", "zgderkluz0.KRU7rWYqkUCyXDCaDRKIHKGT")
+	wantCanonical := "JD2\nGET\n/api/v1/movies/EbQDbA/reviews\nsort_by=hotly&page=1&limit=1\n" +
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n" +
+		"1797388697\nAbCdEfGhIjKlMnOpQrStUv12\nzgderkluz0.KRU7rWYqkUCyXDCaDRKIHKGT"
+	if canonical != wantCanonical {
+		t.Fatalf("canonical =\n%q\nwant\n%q", canonical, wantCanonical)
 	}
-	fixed := time.Unix(1700000000, 0)
-	c.SetNow(func() time.Time { return fixed })
-
-	got := c.Signature()
-	want := "1700000000." + salt + ".dacaffcd8b4e1b35c2752f065e906f3a"
-	if got != want {
-		t.Fatalf("Signature() = %q\nwant %q\n（改了 secret / salt / 拼法？那会让所有请求 403）", got, want)
+	if got, want := v2Sign(deviceSecret, canonical), "a49a057aeceb7421ce0dd24ddb8c28a917685de4e55e8a48196e1dfdb76a0e4b"; got != want {
+		t.Fatalf("v2Sign = %q, want %q", got, want)
 	}
 
-	// 同一秒内多次调用必须一致：时间戳是秒级的，签名不随时间抖动。
-	if again := c.Signature(); again != got {
-		t.Errorf("同一秒内签名不稳定: %q vs %q", again, got)
+	// 设备登记：POST JSON body，最后一行用内置 X-JD-Key，密钥用内置 HMAC key。
+	regBody := []byte(`{"platform":"android","app_version":"official","app_version_number":"1.9.44"}`)
+	regCanonical := v2Canonical("POST", v2DevicePath, "", regBody, "1797388697", "ZyXwVuTsRqPoNmLkJiHgFe98", v2AppKeyID)
+	wantRegCanonical := "JD2\nPOST\n/api/v2/devices\n\n" +
+		"aadcd3048b21493b2dc194ff06e5add1cea71cf0c18a84faaf2176c3ba4d7cdb\n" +
+		"1797388697\nZyXwVuTsRqPoNmLkJiHgFe98\nzgderkluz0"
+	if regCanonical != wantRegCanonical {
+		t.Fatalf("device canonical =\n%q\nwant\n%q", regCanonical, wantRegCanonical)
+	}
+	if got, want := v2Sign(v2AppHMACKey, regCanonical), "5ee868431dae255233643b2fd8ef9ed8ccf133a4873e6881393b1c1610279cce"; got != want {
+		t.Fatalf("device v2Sign = %q, want %q", got, want)
+	}
+}
+
+// TestV2EncodeQueryMatchesSigning 钉住「编出来的 query」与「签进去的 query」是同一个串：
+// 空格必须是 %20（不是 +），保留字符不编码，键按键名排序。
+func TestV2EncodeQueryMatchesSigning(t *testing.T) {
+	got := v2EncodeQuery(url.Values{"q": {"SSIS 001"}, "type": {"movie"}, "limit": {"20"}})
+	if want := "limit=20&q=SSIS%20001&type=movie"; got != want {
+		t.Fatalf("v2EncodeQuery = %q, want %q", got, want)
+	}
+	// 非 ASCII 按 UTF-8 字节百分号编码，大写 hex。
+	if got, want := v2Quote("番号-123_a.b~"), "%E7%95%AA%E5%8F%B7-123_a.b~"; got != want {
+		t.Fatalf("v2Quote = %q, want %q", got, want)
 	}
 }
 
@@ -156,7 +175,7 @@ func TestHotHitsRankingsNotPlayback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(Options{APIBase: srv.URL, Retries: 1})
+	c, err := New(Options{APIBase: srv.URL, Retries: 1, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -191,7 +210,7 @@ func TestHotDefaultsAndRejectsBadParams(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(Options{APIBase: srv.URL, Retries: 1})
+	c, err := New(Options{APIBase: srv.URL, Retries: 1, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -223,7 +242,7 @@ func TestActorRankNeedsNoToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(Options{APIBase: srv.URL, Retries: 1})
+	c, err := New(Options{APIBase: srv.URL, Retries: 1, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

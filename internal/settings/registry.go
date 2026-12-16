@@ -235,6 +235,13 @@ const (
 
 	// 网络。
 	KeyJavAPIBase = "jav_api_base"
+	// KeyJavDeviceID / KeyJavDeviceSecret 是 JAVDB App API（X-JD v2）的设备凭据。
+	//
+	// 2026-12 起上游要求每个请求用「已登记设备」的 secret 做 HMAC 签名；设备由
+	// POST /api/v2/devices 自动登记。登记一次长期有效，所以必须落库：不然每次
+	// 重建客户端都当成新设备重新登记。secret 等同凭据，标 Sensitive。
+	KeyJavDeviceID     = "jav_api_device_id"
+	KeyJavDeviceSecret = "jav_api_device_secret"
 	// KeyJavSiteBase 是 JAVDB **官网**的地址，与 api_base 是两个域名。
 	//
 	// 只在「清单里的影片」用得上：上游 API 没有「按清单 id 取影片」的接口
@@ -797,9 +804,14 @@ func defaultSpecs() []Spec {
 		{Key: KeyJavLastLoginAt, Type: TypeString, Default: "", Hidden: true},
 		{Key: KeyJavLoginCheckedAt, Type: TypeString, Default: "", Hidden: true},
 
-		{Key: KeyJavAPIBase, Type: TypeString, Default: "https://jdforrepam.com/api", Hidden: true},
+		// 默认用当前 App 实际使用的国内线路 apidd.spthgb.com。旧默认 jdforrepam.com
+		// 仍支持 v2 签名（国际线路），已存了旧值的部署不需要改。
+		{Key: KeyJavAPIBase, Type: TypeString, Default: "https://apidd.spthgb.com/api", Hidden: true},
+		// X-JD v2 设备凭据（自动登记后由服务回写）。
+		{Key: KeyJavDeviceID, Type: TypeString, Default: "", Hidden: true},
+		{Key: KeyJavDeviceSecret, Type: TypeString, Default: "", Sensitive: true, Hidden: true},
 		// 三个官方镜像。域名被墙时换一个，或在这里改 Base。
-		{Key: KeyJavAPINodes, Type: TypeString, Default: `[{"name":"jdforrepam.com","base":"https://jdforrepam.com/api"},{"name":"apidd.spthgb.com","base":"https://apidd.spthgb.com/api"},{"name":"apidd.czssdgz.com","base":"https://apidd.czssdgz.com/api"}]`, Hidden: true},
+		{Key: KeyJavAPINodes, Type: TypeString, Default: `[{"name":"apidd.spthgb.com","base":"https://apidd.spthgb.com/api"},{"name":"apidd.czssdgz.com","base":"https://apidd.czssdgz.com/api"},{"name":"jdforrepam.com","base":"https://jdforrepam.com/api"}]`, Hidden: true},
 		{Key: KeyJavJavbusBase, Type: TypeString, Default: "https://www.javbus.com", Hidden: true},
 		// 欧美片刮削源的 API key。**Sensitive**：它是密钥，下发时要掩码（见 secretSpec
 		// 那段警告：前端把掩码当改动回写就会把字面量 ****** 存进库）。

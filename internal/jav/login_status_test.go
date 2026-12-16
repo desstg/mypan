@@ -321,7 +321,11 @@ func TestLoginBannedMarksBanned(t *testing.T) {
 		Message: "帳號已被禁用：系統檢測到該帳號的瀏覽速度遠超正常用戶",
 		Action:  javdb.ActionBannedUser,
 	}}
-	if _, err := svc.Login(ctx, "desstgdesstg", "pw"); err == nil {
+	view, err := svc.StartLogin(ctx)
+	if err != nil {
+		t.Fatalf("StartLogin: %v", err)
+	}
+	if _, err := svc.LoginWithCaptcha(ctx, view.ChallengeID, "AB12", "desstgdesstg", "pw"); err == nil {
 		t.Fatal("封号应当报错")
 	}
 	if got := svc.settings.StringAllowEmpty(settings.KeyJavLoginStatus); got != LoginStatusBanned {
@@ -330,7 +334,11 @@ func TestLoginBannedMarksBanned(t *testing.T) {
 
 	// 密码错是另一档：下一步动作不同。
 	svc.testJavdb = &stubJavdb{loginErr: &javdb.APIError{Message: "帳號或密碼錯誤"}}
-	if _, err := svc.Login(ctx, "desstgdesstg", "wrong"); err == nil {
+	view, err = svc.StartLogin(ctx)
+	if err != nil {
+		t.Fatalf("StartLogin: %v", err)
+	}
+	if _, err := svc.LoginWithCaptcha(ctx, view.ChallengeID, "AB12", "desstgdesstg", "wrong"); err == nil {
 		t.Fatal("密码错应当报错")
 	}
 	if got := svc.settings.StringAllowEmpty(settings.KeyJavLoginStatus); got != LoginStatusError {
@@ -350,11 +358,18 @@ func TestLoginSuccessMarksOK(t *testing.T) {
 	}
 	svc.testJavdb = &stubJavdb{loginToken: "new-token"}
 
-	if _, err := svc.Login(ctx, "desstgdesstg", "pw"); err != nil {
-		t.Fatalf("Login: %v", err)
+	view, err := svc.StartLogin(ctx)
+	if err != nil {
+		t.Fatalf("StartLogin: %v", err)
+	}
+	if _, err := svc.LoginWithCaptcha(ctx, view.ChallengeID, "ab12", "desstgdesstg", "pw"); err != nil {
+		t.Fatalf("LoginWithCaptcha: %v", err)
 	}
 	if got := svc.settings.StringAllowEmpty(settings.KeyJavLoginStatus); got != LoginStatusOK {
 		t.Errorf("状态应当是 ok，got %q", got)
+	}
+	if got := svc.settings.StringAllowEmpty(settings.KeyJavToken); got != "new-token" {
+		t.Errorf("token 应当落库，got %q", got)
 	}
 	if got := svc.settings.StringAllowEmpty(settings.KeyJavLoginMessage); got != "" {
 		t.Errorf("旧错误信息应当清掉，got %q", got)

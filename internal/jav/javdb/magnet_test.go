@@ -92,7 +92,7 @@ func TestMagnetsByIDHitsRightEndpoint(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := New(Options{APIBase: srv.URL, Retries: 1})
+	c, err := New(Options{APIBase: srv.URL, Retries: 1, DeviceID: "test-device", DeviceSecret: "test-secret"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -2,38 +2,124 @@ package javdb
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// Login 用账号密码换 token。
+// LoginCaptcha 是一次图形验证码挑战（上游 /v1/auth/captcha 的返回）。
+type LoginCaptcha struct {
+	// Type 恒为 "image"。
+	Type string
+	// Key 是服务端签发的一次性挑战 key，提交登录时必须原样带回（captcha_key）。
+	Key string
+	// Image 是解码后的图片字节（GIF）。
+	Image []byte
+	// ExpiresIn 是这张图的剩余有效期（上游一般给 300 秒）。
+	ExpiresIn time.Duration
+}
+
+// 登录表单里的「设备」字段。新版 App 登录协议（2026-12 起强制图形验证码）要求
+// 随 /v1/sessions 一起提交；值与抓包一致（安卓 12 / 华为 ALT-AL10）。
+const (
+	loginDeviceName     = "ALT-AL10"
+	loginDeviceModel    = "Huawei/ALT-AL10"
+	loginPlatform       = "android"
+	loginSystemVersion  = "12"
+	loginAppChannel     = "official"
+	loginDefaultCaptTTL = 300 * time.Second
+)
+
+// FetchLoginCaptcha 取一张登录图形验证码。
 //
-// 接口是 multipart 形态：参数放在 query 里，Content-Type 写死一个假 boundary，
-// 与原脚本一致。看起来不标准，但改成标准 multipart body 会被拒。
-func (c *Client) Login(ctx context.Context, username, password string) (string, error) {
+// 两步登录的第一步：匿名 POST /v1/auth/captcha（X-JD v2 签名，不带 token），
+// 返回 base64 GIF、一次性 captcha_key 与有效期。登录提交必须用**同一个**
+// captcha_key —— 所以上层要把 Key 留在服务端，只把图片给用户看。
+func (c *Client) FetchLoginCaptcha(ctx context.Context) (LoginCaptcha, error) {
+	raw, err := c.request(ctx, http.MethodPost, "/v1/auth/captcha", nil, nil, "", false)
+	if err != nil {
+		return LoginCaptcha{}, err
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return LoginCaptcha{}, &APIError{Message: "验证码响应结构不符合预期"}
+	}
+	if env.Success == 0 {
+		msg := env.Message
+		if msg == "" {
+			msg = "获取登录验证码失败"
+		}
+		return LoginCaptcha{}, &APIError{Message: msg, Action: env.Action}
+	}
+	var data struct {
+		Type      string `json:"captcha_type"`
+		Key       string `json:"captcha_key"`
+		Image     string `json:"image"`
+		ExpiresIn int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(env.Data, &data); err != nil {
+		return LoginCaptcha{}, &APIError{Message: "验证码响应结构不符合预期"}
+	}
+	if data.Type != "image" || strings.TrimSpace(data.Key) == "" || data.Image == "" {
+		return LoginCaptcha{}, &APIError{Message: "验证码响应缺少图片或 key（上游协议可能又变了）"}
+	}
+	img, err := base64.StdEncoding.DecodeString(data.Image)
+	if err != nil || len(img) == 0 {
+		return LoginCaptcha{}, &APIError{Message: "验证码图片解码失败"}
+	}
+	ttl := time.Duration(data.ExpiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = loginDefaultCaptTTL
+	}
+	return LoginCaptcha{Type: data.Type, Key: strings.TrimSpace(data.Key), Image: img, ExpiresIn: ttl}, nil
+}
+
+// LoginWithCaptcha 用账号、密码和一次图形验证码换 token。
+//
+// 两步登录的第二步：带 captcha_key + 用户输入的 captcha 提交 /v1/sessions
+// （urlencoded 表单，**不用** query）。验证码与 key 都是一次性的：无论成功失败，
+// 同一张图都不能再用，失败后要重新 FetchLoginCaptcha。
+// 上游若回 BannedUser / 其他错误，action 一并带到 APIError 上供上层区分状态。
+func (c *Client) LoginWithCaptcha(ctx context.Context, username, password, captchaKey, captcha string) (string, error) {
 	username = strings.TrimSpace(username)
+	captchaKey = strings.TrimSpace(captchaKey)
+	// 图片里是小写字母；用户手输大写时统一折成小写（上游按小写比对）。
+	captcha = strings.ToLower(strings.TrimSpace(captcha))
 	if username == "" || password == "" {
 		return "", &APIError{Message: "缺少用户名或密码"}
 	}
-
-	params := url.Values{}
-	for k, v := range device {
-		params.Set(k, v)
+	if captchaKey == "" || captcha == "" {
+		return "", &APIError{Message: "缺少图形验证码"}
 	}
-	params.Set("username", username)
-	params.Set("password", password)
-
-	raw, err := c.request(ctx, http.MethodPost, "/v1/sessions", params, map[string]string{
-		"Content-Type": "multipart/form-data; boundary=--dio-boundary-2210433284",
-	})
+	deviceUUID, err := randomUUIDv4()
 	if err != nil {
 		return "", err
 	}
 
+	form := url.Values{}
+	form.Set("username", username)
+	form.Set("password", password)
+	form.Set("captcha_key", captchaKey)
+	form.Set("captcha", captcha)
+	form.Set("device_uuid", deviceUUID)
+	form.Set("device_name", loginDeviceName)
+	form.Set("device_model", loginDeviceModel)
+	form.Set("platform", loginPlatform)
+	form.Set("system_version", loginSystemVersion)
+	form.Set("app_channel", loginAppChannel)
+	form.Set("app_version", v2AppVersion)
+	form.Set("app_version_number", v2AppVersionNumber)
+
+	raw, err := c.request(ctx, http.MethodPost, "/v1/sessions", nil,
+		[]byte(form.Encode()), "application/x-www-form-urlencoded", false)
+	if err != nil {
+		return "", err
+	}
 	var env envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return "", &APIError{Message: "登录响应结构不符合预期"}
@@ -42,7 +128,11 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 	if len(env.Data) > 0 {
 		_ = json.Unmarshal(env.Data, &sess)
 	}
-	if sess.Token == "" {
+	token := NormalizeToken(sess.Token)
+	if token == "" {
+		token = NormalizeToken(sess.AccessToken)
+	}
+	if token == "" {
 		msg := env.Message
 		if msg == "" {
 			msg = "登录失败：没有拿到 token"
@@ -54,7 +144,6 @@ func (c *Client) Login(ctx context.Context, username, password string) (string, 
 		return "", err
 	}
 
-	token := NormalizeToken(sess.Token)
 	c.mu.Lock()
 	c.token = token
 	c.authNotified = ""

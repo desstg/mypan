@@ -547,6 +547,8 @@ func NewRouter(d Deps) http.Handler {
 
 				r.Get("/config", h.getJavConfig)
 				r.Put("/config", h.updateJavConfig)
+				// 账号密码登录现在分两步：先取图形验证码，再带 captcha 提交登录。
+				r.Post("/config/login/captcha", h.startJavLoginCaptcha)
 				r.Post("/config/login", h.loginJav)
 				// 第二种登录方式：直接贴 token（账号密码被封时的退路，见
 				// jav/login_status.go 的 LoginWithToken）。与上面那条并列，

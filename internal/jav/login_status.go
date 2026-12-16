@@ -180,90 +180,10 @@ func (s *Service) noteUpstreamAuthError(err error) {
 		status = LoginStatusBanned
 	}
 	s.writeLoginStatus(status, err.Error())
-	// 封号重登没用（只会多撞一次上游），其余情况如果有账号密码就自己重登一次。
-	if status != LoginStatusBanned {
-		s.maybeAutoRelogin()
-	}
-}
-
-// autoReloginCooldown 是自动重登的最小间隔。
-//
-// 为什么要冷却：token 失效之后，一页列表就能打出几十个 auth 错（每个请求都报），
-// 而每次重登都是**向上游发一次登录请求**。没有冷却的话，那等于拿自己的账号
-// 去做高频登录 —— 上游判定「异常采集」正是这么来的（这个账号已经被封过一次）。
-const autoReloginCooldown = 5 * time.Minute
-
-// maybeAutoRelogin 在 token 失效后，用库里存的账号密码自动重登一次。
-//
-// # 为什么需要它
-//
-// JAVDB 的登录会话是**单一有效**的：别处（手机 App、另一台实例）一登录，
-// 本地的 token 立刻作废。实测一次大约一小时就会遇上，而失效后只有 TOP250 与
-// 「按实体搜」不能用 —— 用户往往几天后才发现，中间一直对着一个红字状态。
-//
-// # 为什么只在有账号密码时做
-//
-// 只贴了 token 的部署没有密码可用，重登无从谈起；而且那种部署如果自动拿
-// 空凭据去登，反而会把状态搞得更乱。
-//
-// 重登成功时 Login() 自己会把状态写成 ok 并重建客户端，这里不用再管。
-func (s *Service) maybeAutoRelogin() {
-	if !s.claimRelogin() {
-		return
-	}
-	user := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername))
-	pass := s.settings.StringAllowEmpty(settings.KeyJavPassword)
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := s.Login(ctx, user, pass); err != nil {
-			s.logWarn("jav auto relogin failed", "user", user, "err", err)
-			return
-		}
-		s.logInfo("jav auto relogin ok", "user", user)
-	}()
-}
-
-// claimRelogin 取得「这次可以尝试重登」的许可（受冷却 + 有没有账号密码约束）。
-//
-// 返回 false 表示不该登：没账号密码、或者刚登过（冷却中）。
-func (s *Service) claimRelogin() bool {
-	if s.settings == nil {
-		return false
-	}
-	if strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername)) == "" ||
-		s.settings.StringAllowEmpty(settings.KeyJavPassword) == "" {
-		return false
-	}
-	s.reloginMu.Lock()
-	defer s.reloginMu.Unlock()
-	if time.Since(s.reloginAt) < autoReloginCooldown {
-		return false
-	}
-	// **先记账再动手**：登录失败时客户端还会再报一次 auth 错，
-	// 记账放在后面就会自己把自己递归进去。
-	s.reloginAt = time.Now()
-	return true
-}
-
-// autoReloginSync 当场重登一次（同步），返回是否成功。
-//
-// 给「请求当场就需要 token」的分支用：TOP250 在 token 为空时是**本地直接拒**
-// （不发出请求、也就不会触发 OnAuthError 回调），异步重登救不了这一次请求 ——
-// 只能在这里当场登完再打一次。
-func (s *Service) autoReloginSync(ctx context.Context) bool {
-	if !s.claimRelogin() {
-		return false
-	}
-	user := strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavUsername))
-	pass := s.settings.StringAllowEmpty(settings.KeyJavPassword)
-	if _, err := s.Login(ctx, user, pass); err != nil {
-		s.logWarn("jav auto relogin failed", "user", user, "err", err)
-		return false
-	}
-	s.logInfo("jav auto relogin ok", "user", user)
-	return true
+	// 以前这里会在 token 失效后用库里的账号密码自动重登（冷却 5 分钟）。
+	// 2026-12 起登录强制图形验证码，后台没法在无人输入验证码的情况下完成登录；
+	// 再拿账号密码去试只会多撞一次上游、拿到一句 UpgradeRequired。所以自动重登已移除：
+	// 状态保持 invalid，由用户在设置页点「登录」输入验证码。
 }
 
 // noteUpstreamAuthOK 在「需要 token 的接口成功」时把状态翻回 ok。

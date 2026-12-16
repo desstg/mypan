@@ -736,15 +736,10 @@ func (s *Service) rankingUpstream(ctx context.Context, q RankingQuery) (RankingR
 		return RankingResult{Actors: out, Total: len(out), Source: SourceUpstream}, nil
 
 	case RankingTop250:
+		// 没 token 时客户端本地就回 ErrNoToken（见 requireToken）。
+		// 以前这里会当场用账号密码自动登一次；现在登录要过图形验证码，
+		// 自动重登已移除 —— 直接把「需要登录」的提示交给上层。
 		movies, err := client.Top250(ctx, q.Type, q.TypeValue, q.Page, top250PageSize)
-		if errors.Is(err, javdb.ErrNoToken) && s.autoReloginSync(ctx) {
-			// 本地就没有 token（不发请求、也就不会有 OnAuthError 回调）：
-			// 有账号密码的话当场登一次再打一遍，别让用户对着「该接口需要登录」
-			// 去手动点按钮 —— 那是旧版最烦人的一处。
-			if fresh, cerr := s.javdbClient(); cerr == nil {
-				movies, err = fresh.Top250(ctx, q.Type, q.TypeValue, q.Page, top250PageSize)
-			}
-		}
 		if err != nil {
 			return RankingResult{}, upstreamErr(err)
 		}

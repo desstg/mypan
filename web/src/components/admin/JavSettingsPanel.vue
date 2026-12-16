@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import AppButton from "@/components/base/AppButton.vue";
 import AppInput from "@/components/base/AppInput.vue";
+import AppModal from "@/components/base/AppModal.vue";
 import AppSelect from "@/components/base/AppSelect.vue";
 import AccountFolderField from "@/components/admin/AccountFolderField.vue";
 import FolderPickerModal from "@/components/file/FolderPickerModal.vue";
@@ -15,6 +16,7 @@ import {
   addJavServer,
   deleteJavServer,
   fetchJavConfig,
+  fetchJavLoginCaptcha,
   fetchJavLibraryStats,
   fetchJavServers,
   fetchJavSyncSchedule,
@@ -27,6 +29,7 @@ import {
   testJavNodes,
   testJavLTX,
   testJavServer,
+  type JavLoginCaptcha,
 } from "@/api/jav";
 import { useAccountsStore } from "@/stores/accounts";
 import { useConfirm } from "@/composables/useConfirm";
@@ -80,6 +83,13 @@ const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
 const loggingIn = ref(false);
+/** 图形验证码登录弹层：第一步取图（captchaInfo），第二步带用户输入提交。 */
+const captchaOpen = ref(false);
+const captchaInfo = ref<JavLoginCaptcha | null>(null);
+const captchaCode = ref("");
+const captchaLoading = ref(false);
+const captchaSubmitting = ref(false);
+const captchaError = ref("");
 /** tokenLoggingIn 是「用 Token 登录」的进行中状态（会真打一次 Top250，慢一点）。 */
 const tokenLoggingIn = ref(false);
 /** loggingOut 是「退出登录」的进行中状态。 */
@@ -371,24 +381,93 @@ const loginStatusHelp = computed(() => {
     case "banned":
       return "账号被上游封禁了，重新登录也没用。请换一个账号，或用别的账号的 token 登录。";
     case "error":
-      return "上次登录失败（密码错误等）。改好账号密码后重新点「登录」。";
+      return "上次登录失败（账号密码或验证码错误等）。改好后重新点「登录」，会弹出新的图片验证码。";
     default:
-      return "还没有登录。填账号密码登录，或在上面的「Token 登录」粘贴一串 token。";
+      return "还没有登录。填账号密码后点「登录」，按弹出的图片输入验证码；或在上面的「Token 登录」粘贴一串 token。";
   }
 });
 
+/**
+ * 账号密码登录第一步：先取一张图形验证码并弹出输入框。
+ *
+ * 2026-12 起 JAVDB 登录强制图片验证码：用户点了「登录」不代表马上提交，
+ * 而是先看到图片、输入验证码后再提交（submitCaptcha）。
+ */
 async function doLogin() {
+  if (!draft.username.trim() || !draft.password) {
+    toast.error("请先填写 JAVDB 账号与密码");
+    return;
+  }
   loggingIn.value = true;
   try {
-    const res = await loginJav(draft.username, draft.password);
-    toast.success(`登录成功（token ${res.masked}）`);
-    draft.password = "";
-    await load();
+    captchaCode.value = "";
+    captchaError.value = "";
+    captchaInfo.value = await fetchJavLoginCaptcha();
+    captchaOpen.value = true;
   } catch (err) {
-    toast.error(getApiErrorMessage(err, "登录失败"));
+    toast.error(getApiErrorMessage(err, "获取验证码失败"));
   } finally {
     loggingIn.value = false;
   }
+}
+
+/**
+ * 换一张验证码。clearError=false 用于「提交失败后自动换图」——
+ * 这时要保留刚失败的原因（验证码错误 / 密码错误），不能被刷新动作清掉。
+ */
+async function refreshCaptcha(clearError = true) {
+  captchaLoading.value = true;
+  if (clearError) captchaError.value = "";
+  try {
+    captchaInfo.value = await fetchJavLoginCaptcha();
+    captchaCode.value = "";
+  } catch (err) {
+    captchaInfo.value = null;
+    const msg = getApiErrorMessage(err, "获取验证码失败");
+    captchaError.value = captchaError.value || msg;
+    toast.error(msg);
+  } finally {
+    captchaLoading.value = false;
+  }
+}
+
+/** 账号密码登录第二步：把账号、密码和图上的验证码交给后端换 token。 */
+async function submitCaptcha() {
+  const code = captchaCode.value.trim();
+  if (!code) {
+    captchaError.value = "请输入图片中的验证码";
+    return;
+  }
+  if (!captchaInfo.value || captchaSubmitting.value) return;
+  captchaSubmitting.value = true;
+  captchaError.value = "";
+  try {
+    const res = await loginJav(draft.username, draft.password, captchaInfo.value.challenge_id, code);
+    toast.success(`登录成功（token ${res.masked}）`);
+    draft.password = "";
+    captchaOpen.value = false;
+    captchaInfo.value = null;
+    captchaCode.value = "";
+    await load();
+    emit("changed");
+  } catch (err) {
+    const msg = getApiErrorMessage(err, "登录失败");
+    captchaError.value = msg;
+    toast.error(msg);
+    // 验证码一次性：无论答错还是密码错，这次挑战都已作废，必须换一张新图。
+    captchaInfo.value = null;
+    await refreshCaptcha(false);
+  } finally {
+    captchaSubmitting.value = false;
+  }
+}
+
+function closeCaptcha() {
+  if (captchaSubmitting.value) return;
+  captchaOpen.value = false;
+  captchaInfo.value = null;
+  captchaCode.value = "";
+  captchaError.value = "";
 }
 
 /**
@@ -778,7 +857,7 @@ onMounted(async () => {
               <SettingsRowLabel
                 label="账号 / 密码"
                 help-title="账号 / 密码"
-                help-text="Top250 需要登录。填好后点「登录」换 token，之后不用再填密码。账号框填用户名或邮箱都行。"
+                help-text="Top250 需要登录。填好后点「登录」，会弹出一张图片验证码，输入图中字符后提交即可换 token，之后不用再填密码。账号框填用户名或邮箱都行。"
               />
             </template>
             <template #control>
@@ -786,7 +865,7 @@ onMounted(async () => {
               <AppInput v-model="draft.username" placeholder="账号或邮箱" style="width: 150px" />
               <AppInput v-model="draft.password" type="password" placeholder="密码" style="width: 150px" />
               <AppButton size="sm" :disabled="loggingIn" @click="doLogin">
-                {{ loggingIn ? "登录中…" : "登录" }}
+                {{ loggingIn ? "获取验证码…" : "登录" }}
               </AppButton>
             </div>
             </template>
@@ -1471,10 +1550,56 @@ onMounted(async () => {
       @close="pickerOpen = false"
       @resolve="onTargetPicked"
     />
+
+    <!-- JAVDB 账号密码登录第二步：输入图形验证码。
+         上游 2026-12 起登录强制图片验证码（5 位扭曲字母，约 5 分钟有效，一次性）。
+         点图片可换一张；提交失败后会自动换图并保留失败原因。 -->
+    <AppModal
+      :open="captchaOpen"
+      title="JAVDB 登录验证"
+      size="sm"
+      @close="closeCaptcha"
+    >
+      <div class="jav-captcha">
+        <p class="jav-captcha__hint">
+          请输入下方图片中的验证码（通常为 5 位字母）。看不清可点击图片换一张。
+        </p>
+        <button
+          type="button"
+          class="jav-captcha__img-btn"
+          :disabled="captchaLoading || captchaSubmitting"
+          title="点击刷新验证码"
+          @click="refreshCaptcha()"
+        >
+          <img
+            v-if="captchaInfo?.image"
+            :src="captchaInfo.image"
+            alt="JAVDB 图形验证码"
+            class="jav-captcha__img"
+          />
+          <span v-else class="jav-captcha__placeholder">
+            {{ captchaLoading ? "加载中…" : "点击重试" }}
+          </span>
+        </button>
+        <div class="jav-captcha__row">
+          <AppInput
+            v-model="captchaCode"
+            placeholder="输入图片中的验证码"
+            maxlength="8"
+            autocomplete="off"
+            style="flex: 1"
+            @keyup.enter="submitCaptcha"
+          />
+          <AppButton size="sm" :disabled="captchaSubmitting || captchaLoading || !captchaCode.trim()" @click="submitCaptcha">
+            {{ captchaSubmitting ? "登录中…" : "提交登录" }}
+          </AppButton>
+        </div>
+        <p v-if="captchaError" class="jav-captcha__error">{{ captchaError }}</p>
+      </div>
+      <template #footer>
+        <AppButton size="sm" variant="ghost" :disabled="captchaSubmitting" @click="closeCaptcha">取消</AppButton>
+      </template>
+    </AppModal>
   </div>
 </template>
-
-
-
-
 
