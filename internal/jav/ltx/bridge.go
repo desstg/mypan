@@ -78,13 +78,21 @@ func (t *trawlClient) available() bool { return t != nil && t.baseURL != "" }
 
 // ————————————————————— 底层调用 —————————————————————
 
-// post 发一次 JSON 请求。
-func (t *trawlClient) post(path string, body any, out any) error {
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return err
+// call 发一次 trawl 请求（POST/DELETE 等）。
+func (t *trawlClient) call(method, path string, body any, out any) error {
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
 	}
-	req, err := http.NewRequest(http.MethodPost, t.baseURL+path, bytes.NewReader(payload))
+	var rdr io.Reader
+	if payload != nil {
+		rdr = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, t.baseURL+path, rdr)
 	if err != nil {
 		return err
 	}
@@ -115,20 +123,156 @@ func (t *trawlClient) post(path string, body any, out any) error {
 	return nil
 }
 
+// post 发一次 JSON 请求。
+func (t *trawlClient) post(path string, body any, out any) error {
+	return t.call(http.MethodPost, path, body, out)
+}
+
+// deleteSession 尽力删除当前 trawl 会话（失败无所谓：可能本来就不存在）。
+func (t *trawlClient) deleteSession() {
+	_ = t.call(http.MethodDelete, "/sessions/"+trawlSession, nil, nil)
+}
+
 // errTrawlBusy 表示会话正忙（并发请求同一会话）。
 var errTrawlBusy = fmt.Errorf("trawl 会话忙")
 
+// isTrawlTransient 报告错误是否属于「trawl 暂时忙/启动中」这类可以短等重试的情况。
+func isTrawlTransient(err error) bool {
+	if err == nil || err == errTrawlBusy {
+		return false
+	}
+	msg := err.Error()
+	for _, s := range []string{"429", "500", "503", "Scrape deadline exceeded", "busy", "PoolExhausted"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // ————————————————————— 三步调用 —————————————————————
 
-// ensure 保证会话存在且已经过一次盾。
+// ————————————————————— 页面状态机（2026-12-28 站点改版后） —————————————————————
+
+// trawlPageState 是页面当前所处的阶段（ensure 轮询用）。
+type trawlPageState struct {
+	Ready  bool   `json:"ready"`
+	Gate   bool   `json:"gate"`
+	Boot   string `json:"boot"`
+	Human  bool   `json:"human"`
+	Failed bool   `json:"failed"`
+	Error  bool   `json:"error"`
+	Text   string `json:"text"`
+}
+
+// pageStateScript 读页面状态。只看 DOM，不做任何动作。
+//
+// 站点（2026-12-28 实测）启动流程：
+//   - 首屏：SSR 的 18+ 声明门 dialog.gate（body 里是 Disclaimer…）；
+//   - 点门后：先露出 SSR 的目录骨架（#app 里 .ssr-app，此时还没有 ready），
+//     随后应用调首页 API；若该请求的响应是 403 {reason:"verify",sitekey}，
+//     应用把 #app 替换成 <div class="boot human-check">（里面是 Turnstile 部件）；
+//     通过验证后应用重试首页 API 成功，才调用 w_() 给 #app 加 class "ready"。
+//   - 若首页 API 网络失败，页面是 .boot（没有 human-check），文案 Server unreachable / 加载失败。
+const pageStateScript = `JSON.stringify((() => {
+  const app = document.getElementById('app');
+  const boot = app ? app.querySelector('.boot') : null;
+  const txt = (document.body ? document.body.innerText : '') || '';
+  return {
+    ready: !!(app && app.className && app.className.includes('ready')),
+    gate: !!document.querySelector('dialog.gate') || !!document.querySelector('.gate'),
+    boot: boot ? boot.className : '',
+    human: !!(boot && /human-check/.test(boot.className || '')),
+    failed: /Verification failed|验证失败|验证组件加载失败/.test(txt),
+    error: /Server unreachable|加载失败|Failed to load/.test(txt),
+    text: txt.slice(0, 120).replace(/\s+/g, ' ')
+  };
+})())`
+
+// evalValue 直接在保留页面上求值（不触发 ensure，避免递归）。
+func (t *trawlClient) evalValue(expression string, maxTimeoutMS int) (string, error) {
+	var out struct {
+		Value string `json:"value"`
+	}
+	if err := t.post("/sessions/"+trawlSession+"/eval", map[string]any{
+		"expression": expression,
+		"maxTimeout": maxTimeoutMS,
+	}, &out); err != nil {
+		return "", err
+	}
+	return out.Value, nil
+}
+
+// pageState 读当前页面阶段。
+func (t *trawlClient) pageState() (trawlPageState, error) {
+	var st trawlPageState
+	raw, err := t.evalValue(pageStateScript, 20000)
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return st, fmt.Errorf("页面状态返回的不是预期 JSON: %w（%s）", err, truncate(raw, 160))
+	}
+	return st, nil
+}
+
+// solveTurnstile 请 trawl 2.x 去解当前页面动态渲染出来的 Turnstile 验证码。
+//
+// 为什么必须显式调用：站点不是靠跳转触发 Turnstile，而是在 scrape 完成之后，
+// 由前端拿到 API 的 403 verify 响应才动态 render 出来。trawl 的 scrape 期自动过盾
+// 已经结束了，覆盖不到它；2.0.0 起提供的 /sessions/:id/solveCaptchas 正是为
+// 「动作之后才出现的验证码」准备的。旧版 trawl（1.12/1.13）没有这个端点，会回 404。
+func (t *trawlClient) solveTurnstile(maxTimeoutMS int) (bool, error) {
+	var out struct {
+		Attempted []string `json:"attempted"`
+		Solved    []string `json:"solved"`
+	}
+	err := t.call(http.MethodPost, "/sessions/"+trawlSession+"/solveCaptchas", map[string]any{
+		"awaitTypes": []string{"turnstile"},
+		"maxTimeout": maxTimeoutMS,
+	}, &out)
+	if err != nil {
+		return false, err
+	}
+	for _, s := range out.Solved {
+		if strings.EqualFold(s, "turnstile") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// trawlPollInterval 是点掉 18+ 门之后轮询页面状态的间隔。单独提出来是为了单测能调快。
+var trawlPollInterval = 500 * time.Millisecond
+
+// ensure 保证会话存在、页面已过盾且主应用真正加载完成。
 //
 // 已就绪时是**零开销**的（只读一个 bool）；首次或失效后才会真的打请求。
+//
+// 状态机与常见坑（全部为 2026-12-28 在 NAS 真机 + trawl 2.0.1 实测）：
+//
+//  1. 每次从**干净会话**开始：先 delete 再 create。复用一个停在失败验证页的旧会话
+//     只会继续失败；trawl 的会话在超时/浏览器替换时也会被回收（后续 404）。
+//     创建可能因 trawl 的单浏览器池正被别的抓取占用而 500/429 → 短等重试几次。
+//  2. 首页只 scrape **一次**。首屏是 SSR 的 18+ 声明门。
+//     点门后**绝对不要重新 scrape**：站点会在当前页面直接渲染；重新导航在 trawl 1.12
+//     上会返回 500「Scrape deadline exceeded」并把整个会话杀掉（这正是 12-24 起
+//     每天 143 次 round failed 的直接原因之一）。
+//  3. 点门后轮询页面状态（500ms × 最多约 30 秒）：
+//     - #app.ready → 成功；
+//     - boot 含 human-check（或文案 Verification failed / 验证失败）→ 调 solveTurnstile；
+//     解出后等应用回调重试 API 变 ready；解不出（例如 Turnstile 600010：出口 IP / 浏览器
+//     环境被 Cloudflare 判风险）→ 立刻带原因返回 ErrNeedVerify，不傻等；
+//     - boot 普通错误（Server unreachable / 加载失败）→ 点页面上的 Retry 按钮再等；
+//     - 旧版 trawl 没有 solveCaptchas（404）→ 退回纯轮询，让页面自动过盾。
+//  4. 旧版 `#app.ready` 仍是最终的权威判据（新版站点通过验证后依然会给 #app 加 ready）。
 func (t *trawlClient) ensure() error {
 	if t.ready {
 		return nil
 	}
+	t.ready = false
+	t.deleteSession()
 
-	// 1) 建会话。重复创建返回 409 也无所谓 —— 说明它已经在，直接复用。
 	req := map[string]any{
 		"id":       trawlSession,
 		"keepPage": true,
@@ -137,75 +281,110 @@ func (t *trawlClient) ensure() error {
 		// 必填项：直连会被判机房 IP（见文件头）。
 		req["proxy"] = t.proxy
 	}
-	if err := t.post("/sessions", req, nil); err != nil && err != errTrawlBusy {
-		// 409（已存在）之外的错误才真算失败。
-		if !strings.Contains(err.Error(), "409") && !strings.Contains(err.Error(), "already") {
-			return err
+	var createErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		createErr = t.post("/sessions", req, nil)
+		if createErr == nil || createErr == errTrawlBusy ||
+			strings.Contains(createErr.Error(), "409") || strings.Contains(createErr.Error(), "already") {
+			createErr = nil
+			break
 		}
+		if !isTrawlTransient(createErr) {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+	}
+	if createErr != nil {
+		return createErr
 	}
 
-	// 2) 打开站点首页：这一步让 trawl 把 CF 盾 + Turnstile 过一次。
-	//
-	// 注意返回的 content 可能是空的 —— keepPage 模式下页面被保留，
-	// 不随这次请求回传。所以「拿到内容」不是成功判据，能返回 200 就算过。
 	var nav struct {
-		Status     string `json:"status"`
-		Tier       int    `json:"tier"`
-		StatusCode int    `json:"statusCode"`
-		Content    string `json:"content"`
+		Status int `json:"statusCode"`
+		Tier   int `json:"tier"`
 	}
-	if err := t.post("/sessions/"+trawlSession+"/scrape", map[string]any{"url": t.siteURL + "/"}, &nav); err != nil {
+	scrapeErr := error(nil)
+	for attempt := 0; attempt < 2; attempt++ {
+		scrapeErr = t.post("/sessions/"+trawlSession+"/scrape", map[string]any{
+			"url":        t.siteURL + "/",
+			"maxTimeout": 120000,
+		}, &nav)
+		if scrapeErr == nil || !isTrawlTransient(scrapeErr) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if scrapeErr != nil {
+		t.deleteSession()
+		return scrapeErr
+	}
+
+	state, err := t.pageState()
+	if err != nil {
+		t.deleteSession()
 		return err
 	}
-
-	// 2.5) 18+ 免责对话框（2026-12-10 站点改版后新增的那道门）。
-	//
-	// 站点现在首次打开会弹一个 `<dialog class="gate">`「Disclaimer /
-	// I am 18+ · Enter」，此时页面正文只有 5KB、`#app` 上没有 ready ——
-	// 所有 API 一律回 403「请先完成人机验证」（reason=verify）。
-	//
-	// 点掉它只做一件事：往 localStorage 写 `ltx.disclaimer`。**主应用要
-	// 重新加载一次才会渲染**，所以点过之后必须再 scrape 一次；否则页面
-	// 永远停在那个对话框上，probe 永远拿不到 ready（这就是 2026-12-10
-	// 之前「LTX 页很多天没有新内容」的全部原因）。
-	//
-	// 这不是「绕过验证」：18+ 只是一个前端同意框，真正的 Turnstile 之后
-	// 照常要过（trawl 的 tier 4 负责）。这里做的事与真人用户在浏览器里点
-	// 那颗「I am 18+ · Enter」完全同一件。
-	// 探不到 gate 不算失败：老版本站点没有它，页面结构再变也可能问不出来。
-	// 真正有没有进去由下面那次 probe 判，别在这里武断报死。
-	if dismissed, gerr := t.dismissAgeGate(); gerr == nil && dismissed {
-		if err := t.post("/sessions/"+trawlSession+"/scrape", map[string]any{"url": t.siteURL + "/"}, &nav); err != nil {
-			return err
+	if state.Gate {
+		if _, gerr := t.evalValue(ageGateScript, 30000); gerr != nil {
+			t.deleteSession()
+			return gerr
 		}
+		time.Sleep(400 * time.Millisecond)
 	}
 
-	// 3) 用页面状态确认「真的进去了」：Turnstile 没过时 #app 不会变成 ready。
-	//
-	// **必须轮询**：重新加载之后主应用要渲染一会儿（实测 3~5 秒才把 #app
-	// 标成 ready），只问一次会在页面还是空壳时报出假的「人机验证未通过」。
-	// 12 × 1.5s ≈ 18 秒，比一次 scrape 的过盾时间还短，不会把会话拖住太久。
-	const (
-		probeAttempts = 12
-		probeInterval = 1500 * time.Millisecond
-	)
-	probe := `JSON.stringify({ready: !!(document.getElementById('app')||{}).className?.includes?.('ready'), title: document.title})`
-	for attempt := 0; attempt < probeAttempts; attempt++ {
-		var state struct {
-			Value string `json:"value"`
+	const pollAttempts = 60 // 500ms × 60 ≈ 30 秒
+	solveTried := false
+	retryClicked := 0
+	var last trawlPageState
+	for attempt := 0; attempt < pollAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(trawlPollInterval)
 		}
-		if err := t.post("/sessions/"+trawlSession+"/eval", map[string]any{"expression": probe, "maxTimeout": 60000}, &state); err != nil {
-			return err
+		st, perr := t.pageState()
+		if perr != nil {
+			t.deleteSession()
+			return perr
 		}
-		if strings.Contains(state.Value, `"ready":true`) {
+		last = st
+		if st.Ready {
 			t.ready = true
 			return nil
 		}
-		if attempt < probeAttempts-1 {
-			time.Sleep(probeInterval)
+		if st.Human || st.Failed {
+			if !solveTried {
+				solveTried = true
+				solved, serr := t.solveTurnstile(25000)
+				if serr != nil {
+					if strings.Contains(serr.Error(), "404") {
+						// 旧版 trawl 没这个接口：退回纯轮询等页面自动过盾。
+					} else {
+						t.deleteSession()
+						return fmt.Errorf("%w（Turnstile 未通过：%v）", ErrNeedVerify, serr)
+					}
+				} else if solved {
+					// 解出来了：应用的回调会重试 API，继续轮询等 ready。
+					continue
+				} else if st.Failed {
+					t.deleteSession()
+					return fmt.Errorf("%w（Turnstile 验证失败：出口 IP 或浏览器环境被 Cloudflare 判为风险；站点文案：%s）", ErrNeedVerify, st.Text)
+				}
+			}
+			if st.Failed && retryClicked < 1 {
+				// 验证失败后页面有 Retry：点一次重新拿一张，给一次重试机会。
+				retryClicked++
+				_, _ = t.evalValue(`(() => { const b = document.querySelector('#app .boot button'); if (b) { b.click(); return 'clicked'; } return 'no-btn'; })()`, 15000)
+				solveTried = false
+				continue
+			}
+		}
+		if st.Error && retryClicked < 2 {
+			// 首页 API 偶发网络失败（Server unreachable / 加载失败）：点页面上的重试按钮再等。
+			retryClicked++
+			_, _ = t.evalValue(`(() => { const b = document.querySelector('#app .boot button'); if (b) { b.click(); return 'clicked'; } return 'no-btn'; })()`, 15000)
+			continue
 		}
 	}
-	return ErrNeedVerify
+	t.deleteSession()
+	return fmt.Errorf("%w（等待页面就绪超时：boot=%q text=%q）", ErrNeedVerify, last.Boot, last.Text)
 }
 
 // ageGateScript 点掉站点的 18+ 免责对话框。

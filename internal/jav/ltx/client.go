@@ -64,8 +64,9 @@ func (e *ErrRateLimited) Error() string {
 // ErrNeedVerify 表示这一站的 Turnstile 人机验证没过（或会话被回收）。
 //
 // 它不是「失败」而是一个**可重试**的状态：上层置回未就绪、下次调用会重新
-// 预热（重新过盾）。只有反复出现才说明真的有问题（比如 IP 被拉黑）。
-var ErrNeedVerify = errors.New("LTX 站点的人机验证未通过：trawl 会话可能需要重建（检查代理是否可用）")
+// 预热（重新过盾）。只有反复出现才说明真的有问题（比如出口 IP / 浏览器环境
+// 被 Cloudflare 判为风险，Turnstile 返回 600010，或 trawl 的解验证码失败）。
+var ErrNeedVerify = errors.New("LTX 站点的人机验证（Turnstile）未通过：检查 trawl 版本、代理出口是否被 Cloudflare 判风险")
 
 // Options 构造客户端。
 type Options struct {

@@ -366,7 +366,8 @@ func (s *Service) runCatalogPage(ctx context.Context, offset int, advance bool) 
 			s.logInfo("jav ltx catalog paused by rate limit", "retry_after", rl.RetryAfter)
 			return true, nil
 		case errors.Is(err, ltx.ErrNeedVerify):
-			s.logInfo("jav ltx catalog paused: need verify")
+			// 带上具体原因：是 Turnstile 失败、解验证码超时，还是等待页面就绪超时。
+			s.logInfo("jav ltx catalog paused: need verify", "err", err)
 			return true, nil
 		}
 		return true, err

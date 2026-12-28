@@ -139,7 +139,13 @@ func attrAny(a slog.Attr) any {
 	case slog.KindTime:
 		return a.Value.Time().Format(time.RFC3339)
 	default:
-		return a.Value.Any()
+		v := a.Value.Any()
+		// error 是接口：直接塞进 Details 再 JSON 序列化只会得到 {}（标准库不导出
+		// 具体错误类型里的字段）。统一取 Error() 文本，日志里才看得到失败原因。
+		if err, ok := v.(error); ok && err != nil {
+			return err.Error()
+		}
+		return v
 	}
 }
 
