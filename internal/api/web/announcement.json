@@ -1,27 +1,23 @@
 {
-  "notice_version": "2026-12-30-1",
-  "badge": "v3.3.2",
-  "dialog_title": "MyPan v3.3.2",
-  "banner": "LTX 自动拉取恢复：支持复用正常浏览器导出的验证 cookie（ltx_pass）导入 trawl 会话，绕开对自动化浏览器必败的新版动态 Turnstile。",
+  "notice_version": "2026-12-30-2",
+  "badge": "v3.3.3",
+  "dialog_title": "MyPan v3.3.3",
+  "banner": "LTX 领链适配：站点列表不再内联下载链接，改为按资源 id 调 /api/resources/claim 领取真实磁链/ed2k，并遵守每日配额。",
   "special": "",
-  "lead": "12 月下旬 LTX 站把点掉 18+ 门后的首页校验改成了动态 Turnstile。真人的正常浏览器能通过，但 trawl 的 Camoufox 以及被 Playwright/CDP 接管的浏览器都会被 Cloudflare 判风险（错误码 600010），拿不到 token，自动拉取因此停摆。这一版支持把正常浏览器已通过验证的会话凭证导入 trawl，恢复目录拉取。",
+  "lead": "v3.3.2 恢复了目录自动拉取，但站点在 12-30 又改了资源接口：/api/items 的 resources 只剩 id/name/type/size/pending，不再带 link。这一版补上真实链接的领取与配额控制，让新片的磁链能真正入库。",
   "issues": [
     {
-      "title": "为什么一直没更新",
-      "body": "站点在 18+ 门之后，首页接口返回 403 {reason:\"verify\", sitekey}，前端动态渲染 Turnstile，验证通过才给 #app 加 ready。trawl 2.0.1 的 solveCaptchas 能检测到它，但点击后 solved=[]，Turnstile 回调错误码 600010（generic_challenge_failure）。v3.3.1 已把状态机、错误日志和重试修好，日志现在能直接看到失败原因，但自动化浏览器本身过不了这道验证。"
+      "title": "资源列表不再内联链接",
+      "body": "新版列表返回的资源形如 {id:\"res:96f2...\", name:\"WAAA-215\", type:\"magnet\", size:..., pending?}，link 字段为空；条目的 linkId 指向默认资源 id。真实下载链接必须 POST /api/resources/claim，请求体 {\"items\":[{\"code\":\"WAAA-215\",\"resourceId\":\"res:96f2...\"}]}，响应 results[] 里带 {code, resourceId, link}。请求走与 /api/items 相同的 ECDH+AES-GCM 加密会话。"
     },
     {
-      "title": "复用正常浏览器的验证 cookie",
-      "body": "正常浏览器通过验证后，站点会下发 HttpOnly cookie：ltx_pass（path=/，决定能否通过人机验证，有效期约 5 天）和 ltx_crypto（path=/api，调用接口后由服务端自动重发）。新版在每次建立 trawl 会话时读取 cookie 文件，把未过期的 cookie 随 /sessions/:id/scrape 的 cookies 参数导入会话；实测只带 ltx_pass 即可让生产 Items() 查询成功，服务端还会自动下发新的 ltx_crypto。"
+      "title": "自动领链并落库",
+      "body": "目录拉取时，对没有内联链接、存在可领资源（未标记 pending）且库里还没有任何 LTX 磁链的影片，自动调用 claim 领取链接，再按原逻辑写入 jav_magnets 并打上 has_ltx 标记。pending=true 的资源站点还没放行，会跳过；已有 LTX 磁链的片不重复领取，避免浪费配额。"
     },
     {
-      "title": "配置方式与回退",
-      "body": "默认读取容器内 /app/data/ltx_cookies.json（宿主机 data/ltx_cookies.json），可用环境变量 MYPAN_LTX_COOKIE_FILE 指定其他路径。文件格式为浏览器扩展 chrome.cookies.getAll 导出的 JSON（顶层 cookies 数组，含 name/value/domain/path/expirationDate 等）。文件不存在时完全退回原来的 Turnstile 自动过盾流程；文件存在但 ltx_pass 缺失或已过期时，日志会直接提示需要重新导出，不再白等解验证码。"
-    },
-    {
-      "title": "cookie 过期后怎么刷新",
-      "body": "ltx_pass 有效期约 5 天，调用接口不会续期；ltx_crypto 由服务端自动更新。过期前用正常浏览器重新打开 LTX 站点（点掉 18+ 门，让真人浏览器通过验证），把新的 ltx_pass 导出覆盖 ltx_cookies.json 即可，mypan 每次建立会话都会重新读取文件，无需重启。cookie 文件含登录凭证，请保持 600 权限，不要提交到仓库或发给他人。"
+      "title": "每日配额与暂停",
+      "body": "匿名档（tier 0）实测每天 60 条链接配额。站点回 HTTP 429 reason=dailyQuotaExceeded 时，代码会记录 jav ltx claim paused: daily quota exhausted（含已用/上限/重置时间），并暂停领链到配额重置时刻；期间目录元数据照常入库，只是暂不领链接，重置后自动继续，无需重启。"
     }
   ],
-  "footnote": "本版仍保留 v3.3.1 的页面状态机、trawl 忙重试与错误日志改进；trawl 建议 2.0.1 或更新版本。"
+  "footnote": "当前实测配额 60/60 已用尽，重置时间 2026-12-31 00:00；届时会自动开始为待领影片补磁链。trawl 仍需 2.0.1+，LTX 验证 cookie 仍需在 ltx_pass 过期前用正常浏览器刷新。"
 }

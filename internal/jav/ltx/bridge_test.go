@@ -30,6 +30,9 @@ type fakeTrawl struct {
 	solveMode   string // ""|"empty" → solved=[]；"solved" → solved=[turnstile]；"error" → 500；"notfound" → 404
 	// scrapeCookies 记录最近一次 /scrape 请求里携带的导入 cookie。
 	scrapeCookies []Cookie
+	// claimValue 是模拟 /api/resources/claim 的页面返回值（eval 的 value 原始 JSON 字符串）。
+	claimValue string
+	claimCalls int
 }
 
 func (f *fakeTrawl) writeValue(w http.ResponseWriter, v any) {
@@ -89,6 +92,9 @@ func (f *fakeTrawl) handler(w http.ResponseWriter, r *http.Request) {
 		case strings.Contains(body.Expression, "#app .boot button"):
 			f.retryClicks++
 			f.writeValue(w, "clicked")
+		case strings.Contains(body.Expression, "/api/resources/claim"):
+			f.claimCalls++
+			_ = json.NewEncoder(w).Encode(map[string]string{"value": f.claimValue})
 		default:
 			http.Error(w, "unexpected eval expression", http.StatusBadRequest)
 		}

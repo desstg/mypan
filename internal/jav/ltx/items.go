@@ -34,10 +34,17 @@ import (
 
 // Resource 是站点给的一条链接。
 type Resource struct {
+	// ID 是站点给资源的稳定标识（如 res:96f2fb00952cca1f）。2026-12-30 起列表接口
+	// 不再直接返回 link，真实下载链接要用 {code, resourceId} 调 /api/resources/claim 领取。
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Link 是旧版接口直接内联的下载链接（magnet:/ed2k://）；新版列表里为空。
 	Link    string `json:"link"`
 	Type    string `json:"type"`
 	Size    int64  `json:"size"`
 	AddedAt int64  `json:"added_at"`
+	// Pending 为 true 表示该资源还没就绪（站点也不给链接）。
+	Pending bool `json:"pending"`
 }
 
 // Item 是站点目录里的一部片。
@@ -380,7 +387,7 @@ func (it Item) Links() []Link {
 	seen := map[string]struct{}{}
 	out := make([]Link, 0, len(it.Resources)+1)
 
-	add := func(uri, kind string, size int64, addedAt int64) {
+	add := func(uri, kind, nameHint string, size int64, addedAt int64) {
 		uri = strings.TrimSpace(uri)
 		if uri == "" {
 			return
@@ -392,8 +399,12 @@ func (it Item) Links() []Link {
 		if kind == "" {
 			kind = KindOf(uri)
 		}
+		name := NameOf(uri)
+		if name == "" {
+			name = strings.TrimSpace(nameHint)
+		}
 		ln := Link{
-			URI: uri, Kind: kind, Name: NameOf(uri),
+			URI: uri, Kind: kind, Name: name,
 			SizeBytes: size, HasSize: size > 0, Title: it.Title,
 		}
 		if addedAt > 0 {
@@ -403,11 +414,11 @@ func (it Item) Links() []Link {
 	}
 
 	for _, r := range it.Resources {
-		add(r.Link, r.Type, r.Size, r.AddedAt)
+		add(r.Link, r.Type, r.Name, r.Size, r.AddedAt)
 	}
 	// resources 为空时用快捷字段兜底（老数据只有 link）。
 	if len(out) == 0 {
-		add(it.Link, it.LinkType, it.Size, 0)
+		add(it.Link, it.LinkType, "", it.Size, 0)
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -416,6 +427,28 @@ func (it Item) Links() []Link {
 		}
 		return out[i].AddedAt.After(out[j].AddedAt)
 	})
+	return out
+}
+
+// ClaimableResources 返回「只有资源 id、还没有下载链接」且未标记 pending 的资源。
+//
+// 2026-12-30 起列表接口的 resources 只剩 id/name/type/size/pending/added_at，
+// link 为空；真实链接需调 Client.ClaimLinks 领取。pending=true 的资源站点还没放行，
+// 不能领也不用领。旧版接口直接带 link 的资源不会出现在这里（会走 Item.Links）。
+func (it Item) ClaimableResources() []Resource {
+	out := make([]Resource, 0, len(it.Resources))
+	seen := map[string]struct{}{}
+	for _, r := range it.Resources {
+		id := strings.TrimSpace(r.ID)
+		if id == "" || strings.TrimSpace(r.Link) != "" || r.Pending {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, r)
+	}
 	return out
 }
 

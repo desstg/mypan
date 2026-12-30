@@ -147,7 +147,39 @@ func (s *Service) LTXCatalogStepAt(ctx context.Context, offset int, advance bool
 		if created {
 			out.Created++
 		}
+		// 旧版接口：resources[].link 直接内联，saveCatalogLinks 一步落库。
+		directLinks := it.Links()
 		out.Links += s.saveCatalogLinks(ctx, movie, it)
+
+		// 新版接口（2026-12-30 起）：resources 只给 id/name/type/size/pending，
+		// link 为空，真实链接必须用 {code, resourceId} 调 /api/resources/claim 领取。
+		// 只对「没有内联链接、有可领资源、且库里还没有任何 LTX 磁链」的片领，
+		// 避免重复消耗每日配额（匿名档 60 条/天）。
+		if len(directLinks) == 0 && client != nil && !s.ltxClaimPaused() && len(it.ClaimableResources()) > 0 {
+			has, herr := s.movieHasLTXMagnets(ctx, movie)
+			if herr != nil {
+				s.logWarn("jav ltx claim check existing failed", "code", it.Code, "err", herr)
+			} else if !has {
+				got, cerr := s.claimCatalogLinks(ctx, client, movie, it)
+				if cerr != nil {
+					var q *ltx.ErrClaimQuota
+					if errors.As(cerr, &q) {
+						until := time.Now().Add(time.Hour)
+						if q.Quota != nil && q.Quota.ResetAt > 0 {
+							until = time.UnixMilli(q.Quota.ResetAt)
+						}
+						s.pauseLTXClaimUntil(until)
+						s.logInfo("jav ltx claim paused: daily quota exhausted", "until", until.Format("2006-01-02 15:04"), "err", cerr)
+					} else if errors.Is(cerr, ltx.ErrNeedVerify) {
+						s.logWarn("jav ltx claim needs verification", "code", it.Code, "err", cerr)
+					} else {
+						s.logWarn("jav ltx claim failed", "code", it.Code, "err", cerr)
+					}
+				} else {
+					out.Links += got
+				}
+			}
+		}
 	}
 
 	// 推进扫描线。站点没给 total 时按「这一页拿满了就还没到底」判断。

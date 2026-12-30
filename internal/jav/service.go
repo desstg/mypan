@@ -116,6 +116,10 @@ type Service struct {
 	// 不理会 retry_after 的后果是把它拖垮（见 ltx_warm.go 的 ErrRateLimited 注释）。
 	// 用 ltxMu 保护，与缓存共用一把锁（两者都是短临界区，没必要再加一把）。
 	ltxSweepPauseUntil time.Time
+	// ltxClaimPauseUntil 是「领链配额用尽后暂停到什么时候」（零值 = 没暂停）。
+	// 站点匿名档每天 60 条，用尽回 429 + quota.resetAt；期间目录元数据照常入库，
+	// 只是不再尝试 /api/resources/claim。用 ltxMu 保护。
+	ltxClaimPauseUntil time.Time
 	// ltxFailStreak 是**连续失败次数**（成功一次就归零），用来算指数退避。
 	//
 	// 为什么需要它：原来是「失败 → 固定等 2 分钟 → 重试同一批」。
