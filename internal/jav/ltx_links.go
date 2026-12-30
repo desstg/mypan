@@ -27,9 +27,10 @@ package jav
 
 import (
 	"context"
-	"sort"
-	"litepan/internal/domain"
 	"errors"
+	"litepan/internal/domain"
+	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -288,8 +289,6 @@ func sizeOfLink(link ltx.Link) (text string, bytes int64, has bool) {
 	return quality.FormatSize(link.SizeBytes), link.SizeBytes, true
 }
 
-
-
 // LTXTestResult 是「LTX 资源库 → 测试连接」的结果。
 type LTXTestResult struct {
 	OK      bool   `json:"ok"`
@@ -313,9 +312,10 @@ func (s *Service) TestLTX(ctx context.Context, trawlOverride string) LTXTestResu
 	if trawlURL != "" {
 		// 草稿值：现建一个临时客户端，完全不碰 s.ltxClientCached。
 		c, err := ltx.New(ltx.Options{
-			BaseURL:  strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
-			TrawlURL: trawlURL,
-			ProxyURL: s.ltxProxyURL(),
+			BaseURL:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
+			TrawlURL:   trawlURL,
+			ProxyURL:   s.ltxProxyURL(),
+			CookieFile: s.ltxCookieFile(),
 		})
 		if err != nil {
 			return LTXTestResult{Message: err.Error()}
@@ -354,6 +354,17 @@ func (s *Service) ltxProxyURL() string {
 		return s.proxyURL()
 	}
 	return ""
+}
+
+// ltxCookieFile 是正常浏览器导出的 LTX 验证 cookie 文件路径。
+//
+// 默认放在挂载进容器的 data 目录（宿主机 /volume1/docker/mypan/data/ltx_cookies.json）；
+// 可用环境变量 MYPAN_LTX_COOKIE_FILE 覆盖。文件不存在时退回原来的 Turnstile 自动过盾。
+func (s *Service) ltxCookieFile() string {
+	if p := strings.TrimSpace(os.Getenv("MYPAN_LTX_COOKIE_FILE")); p != "" {
+		return p
+	}
+	return "/app/data/ltx_cookies.json"
 }
 
 // ————————————————————— 缓存 —————————————————————
@@ -537,9 +548,10 @@ func (s *Service) ltxClient() (*ltx.Client, error) {
 	s.ltxKey = ""
 
 	client, err := ltx.New(ltx.Options{
-		BaseURL:  strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
-		TrawlURL: trawlURL,
-		ProxyURL: proxy,
+		BaseURL:    strings.TrimSpace(s.settings.StringAllowEmpty(settings.KeyJavLTXBase)),
+		TrawlURL:   trawlURL,
+		ProxyURL:   proxy,
+		CookieFile: s.ltxCookieFile(),
 	})
 	if err != nil {
 		return nil, err
@@ -547,9 +559,3 @@ func (s *Service) ltxClient() (*ltx.Client, error) {
 	s.ltxClientCached, s.ltxKey = client, key
 	return client, nil
 }
-
-
-
-
-
-

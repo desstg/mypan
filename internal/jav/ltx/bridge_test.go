@@ -28,6 +28,8 @@ type fakeTrawl struct {
 	states      []trawlPageState
 	stateIdx    int
 	solveMode   string // ""|"empty" → solved=[]；"solved" → solved=[turnstile]；"error" → 500；"notfound" → 404
+	// scrapeCookies 记录最近一次 /scrape 请求里携带的导入 cookie。
+	scrapeCookies []Cookie
 }
 
 func (f *fakeTrawl) writeValue(w http.ResponseWriter, v any) {
@@ -54,6 +56,11 @@ func (f *fakeTrawl) handler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"ltx","keepPage":true}`))
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions/"+trawlSession+"/scrape":
+		var body struct {
+			Cookies []Cookie `json:"cookies"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.scrapeCookies = body.Cookies
 		f.scrapes++
 		_, _ = w.Write([]byte(`{"tier":4,"statusCode":200,"html":"<dialog class=\"gate\"></dialog>"}`))
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions/"+trawlSession+"/eval":

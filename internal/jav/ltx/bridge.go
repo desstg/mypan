@@ -49,7 +49,10 @@ type trawlClient struct {
 	baseURL string
 	proxy   string
 	siteURL string
-	http    *http.Client
+	// cookieFile 是正常浏览器导出的验证 cookie 文件（见 cookies.go）。
+	// 为空或文件不存在时退回 Turnstile 自动过盾流程。
+	cookieFile string
+	http       *http.Client
 	// ready 记「这个进程内是否已经确保过会话 + 过一次盾」。
 	//
 	// 不清成 false 的话过期后要等到失败才发现；所以每次失败会置回 false，
@@ -58,15 +61,16 @@ type trawlClient struct {
 	ready bool
 }
 
-func newTrawlClient(rawURL, proxyURL, siteURL string) *trawlClient {
+func newTrawlClient(rawURL, proxyURL, siteURL, cookieFile string) *trawlClient {
 	base := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if base == "" {
 		return nil
 	}
 	return &trawlClient{
-		baseURL: base,
-		proxy:   strings.TrimSpace(proxyURL),
-		siteURL: strings.TrimRight(strings.TrimSpace(siteURL), "/"),
+		baseURL:    base,
+		proxy:      strings.TrimSpace(proxyURL),
+		siteURL:    strings.TrimRight(strings.TrimSpace(siteURL), "/"),
+		cookieFile: strings.TrimSpace(cookieFile),
 		// 单次 scrape 可能要过盾，给足时间。trawl 自己的 SCRAPE_MAX_TIMEOUT_MS
 		// 默认 60 秒，这里放宽到 180 秒（首次过盾实测 15~20 秒）。
 		http: &http.Client{Timeout: 180 * time.Second},
@@ -298,16 +302,29 @@ func (t *trawlClient) ensure() error {
 		return createErr
 	}
 
+	// 站点对自动化浏览器的动态 Turnstile 判风险（600010），但正常浏览器导出的
+	// ltx_pass 通行证可以直接复用：把它随 scrape 的 cookies 参数导入 trawl 会话。
+	// 每次 ensure 都重新读文件，用户刷新 cookie 后无需重启 mypan。
+	cookies, _, cookieErr := loadCookiesForTrawl(t.cookieFile, time.Now())
+	if cookieErr != nil {
+		t.deleteSession()
+		return cookieErr
+	}
+
 	var nav struct {
 		Status int `json:"statusCode"`
 		Tier   int `json:"tier"`
 	}
 	scrapeErr := error(nil)
 	for attempt := 0; attempt < 2; attempt++ {
-		scrapeErr = t.post("/sessions/"+trawlSession+"/scrape", map[string]any{
+		scrapeReq := map[string]any{
 			"url":        t.siteURL + "/",
 			"maxTimeout": 120000,
-		}, &nav)
+		}
+		if len(cookies) > 0 {
+			scrapeReq["cookies"] = cookies
+		}
+		scrapeErr = t.post("/sessions/"+trawlSession+"/scrape", scrapeReq, &nav)
 		if scrapeErr == nil || !isTrawlTransient(scrapeErr) {
 			break
 		}

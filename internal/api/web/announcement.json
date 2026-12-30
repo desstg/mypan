@@ -1,27 +1,27 @@
 {
-  "notice_version": "2026-12-28-1",
-  "badge": "v3.3.1",
-  "dialog_title": "MyPan v3.3.1",
-  "banner": "LTX 自动拉取适配新版人机验证流程：点掉 18+ 门后不再重复加载导致 trawl 崩溃；识别动态 Turnstile 并交给 trawl 解；失败原因写进日志。",
+  "notice_version": "2026-12-30-1",
+  "badge": "v3.3.2",
+  "dialog_title": "MyPan v3.3.2",
+  "banner": "LTX 自动拉取恢复：支持复用正常浏览器导出的验证 cookie（ltx_pass）导入 trawl 会话，绕开对自动化浏览器必败的新版动态 Turnstile。",
   "special": "",
-  "lead": "LTX 站在 12 月下旬改了人机验证流程：点掉 18+ 门后主应用直接在当前页面渲染，首页接口返回 reason=verify 时由前端动态渲染 Turnstile，验证通过才给页面加 ready。这一版把自动拉取的状态机跟着改过来，并把失败原因写清楚。",
+  "lead": "12 月下旬 LTX 站把点掉 18+ 门后的首页校验改成了动态 Turnstile。真人的正常浏览器能通过，但 trawl 的 Camoufox 以及被 Playwright/CDP 接管的浏览器都会被 Cloudflare 判风险（错误码 600010），拿不到 token，自动拉取因此停摆。这一版支持把正常浏览器已通过验证的会话凭证导入 trawl，恢复目录拉取。",
   "issues": [
     {
-      "title": "18+ 门后不再重复加载页面",
-      "body": "旧代码点完「I am 18+ · Enter」会再让 trawl 加载一次首页。新版站点点门后会在当前页面直接渲染，再次导航在 trawl 1.12 上会返回 500「Scrape deadline exceeded」并把会话杀掉，日志里只剩 round failed。现在点门后只轮询当前页面状态：#app 变成 ready 才算成功。"
+      "title": "为什么一直没更新",
+      "body": "站点在 18+ 门之后，首页接口返回 403 {reason:\"verify\", sitekey}，前端动态渲染 Turnstile，验证通过才给 #app 加 ready。trawl 2.0.1 的 solveCaptchas 能检测到它，但点击后 solved=[]，Turnstile 回调错误码 600010（generic_challenge_failure）。v3.3.1 已把状态机、错误日志和重试修好，日志现在能直接看到失败原因，但自动化浏览器本身过不了这道验证。"
     },
     {
-      "title": "识别动态 Turnstile 并交给 trawl 解",
-      "body": "点门后站点会先露出 SSR 骨架，随后首页接口返回 403 {reason:\"verify\", sitekey}，页面把 #app 换成 boot human-check 并动态渲染 Turnstile。trawl 2.0 起提供 POST /sessions/:id/solveCaptchas，新代码识别到 human-check 后会自动调用它（awaitTypes:[\"turnstile\"]）；解出后等应用回调重试接口并变 ready。若 trawl 是旧版（没有该接口）则退回纯轮询。"
+      "title": "复用正常浏览器的验证 cookie",
+      "body": "正常浏览器通过验证后，站点会下发 HttpOnly cookie：ltx_pass（path=/，决定能否通过人机验证，有效期约 5 天）和 ltx_crypto（path=/api，调用接口后由服务端自动重发）。新版在每次建立 trawl 会话时读取 cookie 文件，把未过期的 cookie 随 /sessions/:id/scrape 的 cookies 参数导入会话；实测只带 ltx_pass 即可让生产 Items() 查询成功，服务端还会自动下发新的 ltx_crypto。"
     },
     {
-      "title": "失败原因可见，不再只看到 {}",
-      "body": "日志组件以前把 error 对象直接放进 details，JSON 序列化只剩 {}，所以停了几天日志里也看不出原因。现在统一记录 err.Error()；LTX 目录轮询在需要验证时会打出具体原因。trawl 单浏览器池被别的刮削占用导致创建会话 500/429 时也会短等重试。"
+      "title": "配置方式与回退",
+      "body": "默认读取容器内 /app/data/ltx_cookies.json（宿主机 data/ltx_cookies.json），可用环境变量 MYPAN_LTX_COOKIE_FILE 指定其他路径。文件格式为浏览器扩展 chrome.cookies.getAll 导出的 JSON（顶层 cookies 数组，含 name/value/domain/path/expirationDate 等）。文件不存在时完全退回原来的 Turnstile 自动过盾流程；文件存在但 ltx_pass 缺失或已过期时，日志会直接提示需要重新导出，不再白等解验证码。"
     },
     {
-      "title": "当前环境提示",
-      "body": "如果日志出现「Turnstile 未通过」或「Turnstile 验证失败」，说明 Cloudflare 拒绝了 trawl 浏览器这次人机验证（实测错误码 600010，通常与代理出口 IP 或浏览器环境被 Cloudflare 判风险有关），并非入库逻辑出错。需要把 trawl 的代理换成 Cloudflare 认可的出口（或换一个代理节点）；trawl 建议使用 2.0.1 或更新版本。"
+      "title": "cookie 过期后怎么刷新",
+      "body": "ltx_pass 有效期约 5 天，调用接口不会续期；ltx_crypto 由服务端自动更新。过期前用正常浏览器重新打开 LTX 站点（点掉 18+ 门，让真人浏览器通过验证），把新的 ltx_pass 导出覆盖 ltx_cookies.json 即可，mypan 每次建立会话都会重新读取文件，无需重启。cookie 文件含登录凭证，请保持 600 权限，不要提交到仓库或发给他人。"
     }
   ],
-  "footnote": "trawl 需为 2.0.0+ 才会自动调用 solveCaptchas；旧版可继续用但只能等页面自动过盾。换代理时 trawl compose 的 PROXY_URL 与 LitePan「番号相关设置 → LTX 资源库」里的代理要一起改。"
+  "footnote": "本版仍保留 v3.3.1 的页面状态机、trawl 忙重试与错误日志改进；trawl 建议 2.0.1 或更新版本。"
 }

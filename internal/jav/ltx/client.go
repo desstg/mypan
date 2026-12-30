@@ -82,6 +82,11 @@ type Options struct {
 	ProxyURL string
 	// Timeout 是单次调用的上限，默认 180 秒（首次过盾要十几秒）。
 	Timeout time.Duration
+	// CookieFile 是正常浏览器导出的 LTX 验证 cookie 文件（JSON）。
+	//
+	// 可选：文件存在时导入 trawl 会话以复用真人浏览器的 ltx_pass 通行证，
+	// 绕开对自动化浏览器必败的动态 Turnstile；不存在则退回自动过盾流程。
+	CookieFile string
 }
 
 // Client 是 LTX 客户端。可安全并发使用。
@@ -110,7 +115,7 @@ func New(opts Options) (*Client, error) {
 	}
 	return &Client{
 		base:       base,
-		trawl:      newTrawlClient(trawlURL, opts.ProxyURL, base),
+		trawl:      newTrawlClient(trawlURL, opts.ProxyURL, base, opts.CookieFile),
 		queryCache: map[string]queryCacheEntry{},
 	}, nil
 }
